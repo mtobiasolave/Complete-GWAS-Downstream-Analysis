@@ -1572,13 +1572,20 @@ with tab_rg:
         )
         if st.button("📊 Run Genetic Correlation", type="primary", disabled=rg_blocked, key="rg_run"):
             rg_run_cfg = {"traits": sorted(rg_traits), "target": rg_target or ""}
+            rg_run_traits = sorted(set(rg_traits) | ({rg_target} if rg_target else set()))
+            # Re-pass each trait's munge-time N (manual N / N column from the Munge tab): Snakemake
+            # evaluates the munge params of every rg trait while building the DAG
+            rg_extra_config = [f"rg={json.dumps(rg_run_cfg)}"]
+            rg_munge_n = munge_n_config(rg_run_traits, MUNGED_DIR)
+            if rg_munge_n:
+                rg_extra_config.append(f"ldsc={json.dumps(rg_munge_n)}")
             try:
                 start_run(
                     "rg",
-                    sorted(set(rg_traits) | ({rg_target} if rg_target else set())),
+                    rg_run_traits,
                     engine,
                     int(cores),
-                    extra_config=[f"rg={json.dumps(rg_run_cfg)}"],
+                    extra_config=rg_extra_config,
                     forcerun="ldsc_rg" if rerun_pairs else None,
                 )
                 st.rerun()
