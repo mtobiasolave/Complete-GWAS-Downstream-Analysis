@@ -53,8 +53,26 @@ from ldsc_h2_summary import (  # noqa: E402
     requested_h2_settings,
     validate_prevalence,
 )
+import snp_effects  # noqa: E402
 
 RUNS_DIR = ROOT / "logs" / "runs"
+# SNP effect inspector (DNA & RNA tabs): per-trait raw GWAS extracts, harmonized in snp_effects.py
+SNP_EFFECTS_CACHE_DIR = ROOT / "results" / ".cache" / "snp_effects"
+EFFECT_SCALES = ["Harmonized BETA (95% CI)", "Harmonized Z"]
+# Diverging pair (reference palette blue / red) + neutral gray; marker shape is the non-color cue
+EFFECT_COLORS = {
+    snp_effects.RISK: "#ec4647",
+    snp_effects.PROTECTIVE: "#257de0",
+    snp_effects.NEUTRAL: "#898781",
+    snp_effects.UNKNOWN: "#898781",
+}
+EFFECT_SYMBOLS = {
+    snp_effects.RISK: "triangle-right",
+    snp_effects.PROTECTIVE: "triangle-left",
+    snp_effects.NEUTRAL: "diamond",
+    snp_effects.UNKNOWN: "circle",
+}
+DIRECTION_ICONS = {snp_effects.RISK: "🔴", snp_effects.PROTECTIVE: "🔵", snp_effects.NEUTRAL: "⚪", snp_effects.UNKNOWN: "❔"}
 DNA_TABLE = ROOT / "results" / "dna" / "pleiotropy_dna.tsv"
 RNA_TABLE = ROOT / "results" / "rna" / "pleiotropy_rna.tsv"
 MUNGED_DIR = ROOT / "results" / "munged"
@@ -428,6 +446,195 @@ def show_table(df: pd.DataFrame, columns: list, file_name: str, key: str) -> Non
         mime="text/tab-separated-values",
         key=f"{key}_download",
     )
+
+
+@st.cache_data(show_spinner=False, max_entries=128)
+def load_trait_effects(trait: str, gwas_path: str, signature: tuple, snps: tuple) -> tuple:
+    """Per-trait effect statistics of `snps` (raw GWAS, disk-cached by snp_effects); `signature`
+    (GWAS size, mtime) keys the in-memory cache so a replaced GWAS file is re-read."""
+    return snp_effects.trait_effects(trait, gwas_path, snps, SNP_EFFECTS_CACHE_DIR)
+
+
+def effect_forest(table: pd.DataFrame, allele: str, scale: str) -> go.Figure:
+    """Harmonized BETA (± 1.96 SE) or Z per trait, centered on 0, colored and shaped by direction."""
+    use_z = scale == EFFECT_SCALES[1]
+    value_col = "Harmonized Z" if use_z else "Harmonized BETA"
+    df = table.dropna(subset=[value_col]).sort_values(value_col)
+    fig = go.Figure()
+    for direction in (snp_effects.PROTECTIVE, snp_effects.NEUTRAL, snp_effects.RISK, snp_effects.UNKNOWN):
+        part = df[df["Direction"] == direction]
+        if part.empty:
+            continue
+        half_ci = (1.96 * part["SE"]).where(part["Harmonized BETA"].notna())
+        symbols = [EFFECT_SYMBOLS[direction] + ("" if counted else "-open") for counted in part["COUNTED"]]
+        fig.add_trace(go.Scatter(
+            x=part[value_col], y=part["Trait"], mode="markers", name=direction,
+            marker=dict(color=EFFECT_COLORS[direction], size=12, symbol=symbols, line=dict(width=2, color=EFFECT_COLORS[direction])),
+            error_x=None if use_z else dict(type="data", array=half_ci.fillna(0), color=EFFECT_COLORS[direction],
+                                            thickness=2, width=4),
+            customdata=part[["Harmonized BETA", "CI_LOW", "CI_HIGH", "Harmonized OR", "Harmonized Z", "P-value",
+                             "Harmonization status", "Original metric"]].to_numpy(),
+            hovertemplate=(
+                "<b>%{y}</b> · " + direction +
+                "<br>BETA = %{customdata[0]:.4f} (95% CI %{customdata[1]:.4f} to %{customdata[2]:.4f})"
+                "<br>OR = %{customdata[3]:.4f} · Z = %{customdata[4]:.2f} · P = %{customdata[5]:.2e}"
+                "<br>%{customdata[6]} · original %{customdata[7]}<extra></extra>"
+            ),
+        ))
+    fig.add_vline(x=0, line_dash="dash", line_width=1, line_color=EFFECT_COLORS[snp_effects.NEUTRAL])
+    measure = "Harmonized Z" if use_z else "Harmonized BETA (95% CI)"
+    fig.update_xaxes(title=f"← Protective   ·   {measure} for allele {allele}   ·   Risk →", zeroline=False)
+    fig.update_yaxes(categoryorder="array", categoryarray=df["Trait"].tolist(), title=None)
+    fig.update_layout(
+        height=min(180 + 36 * len(df), 900),
+        margin=dict(t=40, l=10, r=10, b=10),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+    )
+    return fig
+
+
+def snp_effect_inspector(view: pd.DataFrame, key: str, other_snps: set, other_track: str,
+                         universe: tuple, all_traits: list, gwas_paths: dict) -> None:
+    """Pick one filtered SNP and compare its harmonized effect size and direction across traits."""
+    st.divider()
+    st.subheader("🧭 SNP effect direction across traits")
+    st.caption(
+        "Compare the selected SNP's effect size (BETA / OR) and direction across the GWAS where it is "
+        "BH-significant, with every trait harmonized to one reference allele. Statistics come from the raw "
+        "GWAS files (the pipeline's tables keep no alleles); each trait's file is read once and cached."
+    )
+    if view.empty:
+        st.info("No SNP matches the current filters.")
+        return
+
+    ordered = view.sort_values(["N_SELECTED", "MIN_FDR_BH"], ascending=[False, True])
+    options = ordered["SNP"].tolist()
+    select_key = f"{key}_effect_snp_select"
+    if st.session_state.get(select_key) not in (None, *options):
+        st.session_state.pop(select_key)               # filtered out since it was chosen
+    n_traits = dict(zip(ordered["SNP"], ordered["N_TRAITS"]))
+
+    def option_label(snp):
+        label = f"{snp} · {n_traits[snp]} trait{'s' if n_traits[snp] != 1 else ''}"
+        return label + (f" · ⇄ also in {other_track} methylation" if snp in other_snps else "")
+
+    snp = st.selectbox(
+        "SNP to inspect", options, index=None, key=select_key, format_func=option_label,
+        placeholder=f"Choose one of the {len(options):,} SNPs matching the filters…",
+        help=f"Ordered like the table. ⇄ = the SNP is also BH-significant in the {other_track} methylation track.",
+    )
+    if snp is None:
+        return
+
+    col_flip, col_all, col_scale = st.columns([1, 1.4, 1.6])
+    flip = col_flip.toggle("Flip reference allele", key=f"{key}_effect_flip",
+                           help="Report effects for the other allele (BETA → −BETA, OR → 1/OR).")
+    include_all = col_all.toggle(
+        "Include traits where it is not BH-significant", key=f"{key}_effect_all_traits",
+        help="Also show every other trait with BH-significant SNPs in this run. The first use reads those "
+        "traits' GWAS files once (large files can take a few minutes); later views are instant.",
+    )
+    scale = col_scale.radio("Plot", EFFECT_SCALES, key=f"{key}_effect_scale", horizontal=True)
+
+    significant = list(ordered.set_index("SNP").at[snp, "TRAIT_LIST"])
+    traits = sorted(set(all_traits) | set(significant)) if include_all else significant
+    no_file = [t for t in traits if t not in gwas_paths]
+    traits = [t for t in traits if t in gwas_paths]
+
+    effects, failed = {}, []
+    pending = [t for t in traits if snp_effects.needs_extraction(SNP_EFFECTS_CACHE_DIR, t, gwas_paths[t], universe)]
+    status = st.status(f"Reading {len(pending)} GWAS file(s) once…", expanded=True) if pending else None
+    for trait in traits:
+        path = gwas_paths[trait]
+        try:
+            if status is not None and trait in pending:
+                size_mb = os.path.getsize(path) / 1e6
+                status.write(f"{trait} ({size_mb:,.0f} MB)")
+            stat = os.stat(path)
+            effects[trait], _ = load_trait_effects(trait, path, (stat.st_size, stat.st_mtime_ns), universe)
+        except (OSError, ValueError) as exc:
+            failed.append(f"{trait} ({exc})")
+    if status is not None:
+        status.update(label=f"Read {len(pending)} GWAS file(s); cached for later views.", state="complete", expanded=False)
+
+    records = snp_effects.snp_records(snp, traits, effects)
+    absent = [t for t in traits if t in effects and t not in set(records["TRAIT"])]
+    if records.empty:
+        st.info(f"{snp} was not found in the GWAS files of {', '.join(traits) or 'any selected trait'}.")
+        return
+
+    ref, table = snp_effects.harmonize_records(records, flip=flip)
+    allele = ref.get("A1", "?")
+    summary = snp_effects.concordance_summary(table, allele)
+    banner = {"concordant_risk": st.success, "concordant_protective": st.success, "discordant": st.warning}
+    banner.get(summary["kind"], st.info)(f"**{summary['message']}**")
+    if ref:
+        st.caption(
+            f"Reference alleles A1_ref / A2_ref = **{ref['A1']} / {ref['A2']}**, from {ref['trait']}"
+            + (" (flipped)" if ref["flipped"] else "") + f". Effects are for allele **{allele}**. "
+            "Risk = harmonized BETA > 0 (OR > 1); for continuous traits, the allele increases the trait."
+        )
+    if (table["Harmonization status"] == snp_effects.STATUS_PAL_AMBIGUOUS).any():
+        st.warning(
+            "This is a palindromic (A/T or C/G) SNP and some files lack a usable effect-allele frequency "
+            "(or it is close to 0.5), so their strand cannot be determined. Those rows show the direction implied "
+            "by the allele labels, drawn as open markers, and are **not counted** in the summary."
+        )
+
+    shown = table.copy()
+    shown["Direction"] = shown["Direction"].map(lambda d: f"{DIRECTION_ICONS.get(d, '')} {d}")
+    if include_all:
+        shown.insert(1, "BH significant", shown["Trait"].isin(significant))
+    st.dataframe(
+        shown.drop(columns=["CI_LOW", "CI_HIGH", "COUNTED", "Z_SOURCE"]),
+        hide_index=True, width="stretch",
+        column_config={
+            "Harmonized BETA": st.column_config.NumberColumn(f"Harmonized BETA ({allele})", format="%.4f"),
+            "Harmonized OR": st.column_config.NumberColumn(f"Harmonized OR ({allele})", format="%.4f"),
+            "Harmonized Z": st.column_config.NumberColumn(f"Harmonized Z ({allele})", format="%.2f"),
+            "SE": st.column_config.NumberColumn("SE", format="%.4f"),
+            "P-value": st.column_config.NumberColumn("P-value", format="%.2e"),
+            "BH significant": st.column_config.CheckboxColumn("BH significant"),
+        },
+    )
+    plotted = table.dropna(subset=["Harmonized Z" if scale == EFFECT_SCALES[1] else "Harmonized BETA"])
+    if plotted.empty:
+        st.info("No trait has a value on this scale; switch the plot to the other scale.")
+    else:
+        st.plotly_chart(effect_forest(table, allele, scale), key=f"{key}_effect_forest")
+    if scale == EFFECT_SCALES[0] and len(plotted) < len(table):
+        st.caption(f"Not plotted (no BETA/OR, Z only): {', '.join(sorted(set(table['Trait']) - set(plotted['Trait'])))}. "
+                   "Switch to **Harmonized Z** to see every trait.")
+
+    notes = []
+    if key == "dna":
+        notes.append("For LD proxies, the effect shown is the SNP's own association in each GWAS "
+                     "(the BH test was done on its tag SNP).")
+    if absent:
+        notes.append(f"Not in the GWAS file: {', '.join(absent)}.")
+    if no_file:
+        notes.append(f"No GWAS file found for: {', '.join(no_file)}.")
+    if failed:
+        notes.append(f"Could not read: {'; '.join(failed)}.")
+    if "BETA" in set(records["METRIC"]):
+        notes.append("BETA magnitudes are on each GWAS's own scale (log-odds for case-control logistic models, "
+                     "trait units for linear models); exp(BETA) is an odds ratio only for log-odds. Compare "
+                     "directions, or use the Z view to compare strength.")
+    with st.expander("How these effects were harmonized"):
+        st.markdown(
+            "- **Scale:** OR → BETA = ln(OR); BETA → OR = exp(BETA); traits reporting only Z keep a harmonized Z. "
+            "SE of an OR file is the SE of ln(OR). Z = reported Z, else BETA/SE, else from the two-sided P.\n"
+            "- **Alleles:** same A1/A2 → aligned; swapped → BETA → −BETA, OR → 1/OR; strand complement of a "
+            "non-palindromic SNP → strand-aligned/-flipped; A/T or C/G SNPs are resolved with the effect-allele "
+            f"frequency only when MAF < {snp_effects.PALINDROME_MAF_MAX} in both files, otherwise flagged.\n"
+            + "".join(f"- {note}\n" for note in notes)
+        )
+        st.dataframe(
+            records.assign(**{"Z source": table["Z_SOURCE"].to_numpy()})[
+                ["TRAIT", "A1", "A2", "METRIC", "REPORTED", "SE", "Z", "Z source", "P", "EAF"]],
+            hide_index=True, width="stretch",
+            column_config={"TRAIT": "Trait", "EAF": st.column_config.NumberColumn("EAF (A1)", format="%.3f")},
+        )
 
 
 def missing_results(track: str, target: str) -> None:
@@ -1009,6 +1216,15 @@ st.caption(
 
 st.fragment(run_monitor, run_every=3 if run_active else None)()
 
+# Shared by the SNP effect inspectors of the DNA and RNA tabs: every SNP of both tables is
+# extracted in one pass per trait GWAS, so switching SNPs (or tabs) needs no further reads
+dna_table, rna_table = table_or_none(DNA_TABLE), table_or_none(RNA_TABLE)
+effect_tables = [df for df in (dna_table, rna_table) if df is not None]
+dna_snps = set(dna_table["SNP"]) if dna_table is not None else set()
+rna_snps = set(rna_table["SNP"]) if rna_table is not None else set()
+effect_universe = tuple(sorted(dna_snps | rna_snps))
+effect_traits = sorted({t for df in effect_tables for traits in df["TRAIT_LIST"] for t in traits})
+
 tab_dna, tab_rna, tab_multi, tab_munge, tab_rg, tab_h2 = st.tabs(
     [
         "🧬 DNA Methylation",
@@ -1048,6 +1264,7 @@ with tab_dna:
             "pleiotropy_dna_filtered.tsv",
             "dna",
         )
+        snp_effect_inspector(dna_view, "dna", rna_snps, "RNA", effect_universe, effect_traits, gwas_files)
 
 with tab_rna:
     rna_df = table_or_none(RNA_TABLE)
@@ -1075,6 +1292,7 @@ with tab_rna:
             "pleiotropy_rna_filtered.tsv",
             "rna",
         )
+        snp_effect_inspector(rna_view, "rna", dna_snps, "DNA", effect_universe, effect_traits, gwas_files)
 
 with tab_multi:
     if not (DNA_TABLE.exists() and RNA_TABLE.exists()):
