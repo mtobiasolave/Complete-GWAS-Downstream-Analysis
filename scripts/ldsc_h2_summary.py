@@ -158,10 +158,10 @@ def munge_n_source(munge_log: Path) -> Tuple[str, str]:
 def munge_n_config(traits: Sequence[str], munged_dir) -> Dict[str, Dict[str, object]]:
     """Snakemake config `ldsc` overrides that reproduce each trait's munge-time N flag.
 
-    The h2 target depends on results/munged/{trait}.sumstats.gz, so Snakemake evaluates the
-    munge_sumstats params for every h2 trait while building the DAG, even when the munged file
-    is up to date. A manual N (or N column) chosen in the Munge tab is only passed to that munge
-    run, so an h2 run without it fails for GWAS files without a recognized N column
+    The h2 and rg targets depend on results/munged/{trait}.sumstats.gz, so Snakemake evaluates
+    the munge_sumstats params for every trait of the run while building the DAG, even when the
+    munged file is up to date. A manual N (or N column) chosen in the Munge tab is only passed to
+    that munge run, so an h2/rg run without it fails for GWAS files without a recognized N column
     ("No sample-size column in header ..."). The munge log's Call block records the N flag used
     (--N value or --N-col column); passing it back makes the DAG build and keeps a re-munge,
     if one is triggered, on the same sample size. Traits without a readable N flag are left out
