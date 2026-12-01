@@ -155,6 +155,42 @@ def munge_n_source(munge_log: Path) -> Tuple[str, str]:
     return "total", f"column {value}"
 
 
+def munge_n_config(traits: Sequence[str], munged_dir) -> Dict[str, Dict[str, object]]:
+    """Snakemake config `ldsc` overrides that reproduce each trait's munge-time N flag.
+
+    The h2 target depends on results/munged/{trait}.sumstats.gz, so Snakemake evaluates the
+    munge_sumstats params for every h2 trait while building the DAG, even when the munged file
+    is up to date. A manual N (or N column) chosen in the Munge tab is only passed to that munge
+    run, so an h2 run without it fails for GWAS files without a recognized N column
+    ("No sample-size column in header ..."). The munge log's Call block records the N flag used
+    (--N value or --N-col column); passing it back makes the DAG build and keeps a re-munge,
+    if one is triggered, on the same sample size. Traits without a readable N flag are left out
+    (config.yaml / auto-detection apply as before).
+    """
+    n_override: Dict[str, object] = {}
+    n_col_override: Dict[str, object] = {}
+    for trait in traits:
+        log_path = Path(munged_dir) / f"{trait}.log"
+        text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+        match = MUNGE_N_RE.search(text)
+        if not match:
+            continue
+        flag, value = match.groups()
+        if flag == "N":
+            n_value = _to_float(value)
+            if not (np.isfinite(n_value) and n_value > 0):
+                continue
+            n_override[trait] = int(n_value) if n_value.is_integer() else n_value
+            n_col_override[trait] = ""
+        else:
+            # An empty manual N lets the column apply (manual N takes precedence in munging)
+            n_override[trait] = ""
+            n_col_override[trait] = value
+    if not n_override:
+        return {}
+    return {"n_override": n_override, "n_col_override": n_col_override}
+
+
 # =====================================================================
 # 2. LDSC --h2 Log Parsing
 # =====================================================================
