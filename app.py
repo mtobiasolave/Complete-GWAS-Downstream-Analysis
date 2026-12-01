@@ -48,6 +48,7 @@ from ldsc_h2_summary import (  # noqa: E402
     H2_RESULT_COLUMNS,
     H2_TABLE_COLUMNS,
     logged_h2_settings,
+    munge_n_config,
     munge_n_source,
     parse_h2_log,
     requested_h2_settings,
@@ -1789,13 +1790,19 @@ with tab_h2:
             or (len(h2_up_to_date) == len(h2_traits) and not rerun_h2)
         )
         if st.button("🌱 Run Heritability", type="primary", disabled=h2_blocked, key="h2_run"):
+            # Re-pass each trait's munge-time N (manual N / N column from the Munge tab): Snakemake
+            # evaluates the munge params of every h2 trait while building the DAG
+            h2_extra_config = [f"h2={json.dumps(h2_run_cfg)}"]
+            h2_munge_n = munge_n_config(sorted(h2_traits), MUNGED_DIR)
+            if h2_munge_n:
+                h2_extra_config.append(f"ldsc={json.dumps(h2_munge_n)}")
             try:
                 start_run(
                     "h2",
                     sorted(h2_traits),
                     engine,
                     int(cores),
-                    extra_config=[f"h2={json.dumps(h2_run_cfg)}"],
+                    extra_config=h2_extra_config,
                     forcerun="ldsc_h2" if rerun_h2 else None,
                 )
                 st.rerun()
