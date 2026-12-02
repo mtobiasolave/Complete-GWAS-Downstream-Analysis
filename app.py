@@ -54,6 +54,7 @@ from ldsc_h2_summary import (  # noqa: E402
     requested_h2_settings,
     validate_prevalence,
 )
+import job_status  # noqa: E402
 import snp_effects  # noqa: E402
 
 RUNS_DIR = ROOT / "logs" / "runs"
@@ -290,6 +291,28 @@ def read_log_tail(path: Path, max_bytes: int = 64_000) -> str:
         f.seek(0, os.SEEK_END)
         f.seek(max(0, f.tell() - max_bytes))
         return f.read().decode("utf-8", errors="replace")
+
+
+def job_statuses(run: dict, status: str, outputs: dict, kind: str, ldsc_logs: dict = None) -> dict:
+    """{key: status label} for the jobs of `run` producing `outputs` ({key: output Path}).
+
+    Uses the run's Snakemake log, its exit state and the LDSC log content (scripts/job_status.py),
+    never file mtimes against the run start: cluster file timestamps need not follow this host's clock.
+    """
+    log_path = ROOT / run["log"]
+    log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+    jobs = job_status.parse_run_log(log_text)
+    rel_outputs = {key: path.relative_to(ROOT).as_posix() for key, path in outputs.items()}
+    slurm_states = {}
+    if run["engine"] == "slurm" and status in job_status.ACTIVE_RUN:
+        slurm_states = job_status.squeue_states(job_status.unfinished_slurm_ids(jobs, rel_outputs.values()))
+    ldsc_logs = ldsc_logs or {}
+    return job_status.run_statuses(
+        jobs, rel_outputs, status,
+        lambda key: job_status.output_ok(outputs[key], kind, ldsc_logs.get(key)),
+        forcerun=bool(run.get("forcerun")),
+        slurm_states=slurm_states,
+    )
 
 
 def run_monitor() -> None:
@@ -693,22 +716,13 @@ def file_head(path: Path, n_lines: int = 5) -> str:
         return "".join(line for _, line in zip(range(n_lines), f))
 
 
-def munge_trait_status(trait: str, run: dict, status: str) -> str:
-    """Per-trait state within a munge run, from output/log mtimes relative to the run start."""
-    started = datetime.fromisoformat(run["started"]).timestamp()
-    output = MUNGED_DIR / f"{trait}.sumstats.gz"
-    live_log = MUNGE_LOG_DIR / f"{trait}.log"
-    if output.exists() and output.stat().st_mtime >= started:
-        return "✅ Done"
-    if live_log.exists() and live_log.stat().st_mtime >= started:
-        if status in ("running", "pending"):
-            return "⏳ Running"
-        return "⛔ Cancelled" if status == "cancelled" else "❌ Failed"
-    if output.exists() and not run.get("forcerun"):
-        return "✅ Done (already up to date)"
-    if status in ("running", "pending"):
-        return "🕒 Queued"
-    return "⛔ Cancelled" if status == "cancelled" else "❌ Failed"
+def munge_statuses(run: dict, status: str) -> dict:
+    """{trait: status} within a munge run; a result needs its LDSC munge log to show the written file."""
+    traits = run["traits"]
+    return job_statuses(
+        run, status, {t: MUNGED_DIR / f"{t}.sumstats.gz" for t in traits}, "munge",
+        ldsc_logs={t: MUNGED_DIR / f"{t}.log" for t in traits},
+    )
 
 
 def munge_monitor() -> None:
@@ -720,8 +734,9 @@ def munge_monitor() -> None:
 
     status = run_status(run)
     st.markdown(f"**Latest munging run** `{run['id']}` — {status}")
+    states = munge_statuses(run, status)
     st.dataframe(
-        pd.DataFrame([{"Trait": t, "Status": munge_trait_status(t, run, status)} for t in run["traits"]]),
+        pd.DataFrame([{"Trait": t, "Status": states[t]} for t in run["traits"]]),
         hide_index=True,
     )
     trait = st.selectbox("Log viewer", run["traits"], key="munge_log_trait")
@@ -839,22 +854,9 @@ def rg_run_pairs(run: dict) -> list:
     return []
 
 
-def rg_pair_status(stem: str, run: dict, status: str) -> str:
-    """Per-pair state within an rg run, from output/log mtimes relative to the run start."""
-    started = datetime.fromisoformat(run["started"]).timestamp()
-    output = RG_DIR / f"{stem}.log"
-    live_log = RG_STDOUT_DIR / f"{stem}.log"
-    if output.exists() and output.stat().st_mtime >= started:
-        return "✅ Done"
-    if live_log.exists() and live_log.stat().st_mtime >= started:
-        if status in ("running", "pending"):
-            return "⏳ Running"
-        return "⛔ Cancelled" if status == "cancelled" else "❌ Failed"
-    if output.exists() and not run.get("forcerun"):
-        return "✅ Done (already up to date)"
-    if status in ("running", "pending"):
-        return "🕒 Queued"
-    return "⛔ Cancelled" if status == "cancelled" else "❌ Failed"
+def rg_statuses(stems: list, run: dict, status: str) -> dict:
+    """{pair stem: status} within an rg run (output: the pair's LDSC log)."""
+    return job_statuses(run, status, {stem: RG_DIR / f"{stem}.log" for stem in stems}, "rg")
 
 
 def rg_monitor() -> None:
@@ -866,7 +868,8 @@ def rg_monitor() -> None:
 
     status = run_status(run)
     stems = [pair_stem(*pair) for pair in rg_run_pairs(run)]
-    states = [rg_pair_status(stem, run, status) for stem in stems]
+    pair_states = rg_statuses(stems, run, status)
+    states = [pair_states[stem] for stem in stems]
     n_done = sum(state.startswith("✅") for state in states)
     box_state = "running" if status in ("running", "pending") else "complete" if status == "succeeded" else "error"
     with st.status(
@@ -941,22 +944,9 @@ def h2_run_traits(run: dict) -> list:
     return []
 
 
-def h2_trait_status(trait: str, run: dict, status: str) -> str:
-    """Per-trait state within an h2 run, from output/log mtimes relative to the run start."""
-    started = datetime.fromisoformat(run["started"]).timestamp()
-    output = H2_DIR / f"{trait}.log"
-    live_log = H2_STDOUT_DIR / f"{trait}.log"
-    if output.exists() and output.stat().st_mtime >= started:
-        return "✅ Done"
-    if live_log.exists() and live_log.stat().st_mtime >= started:
-        if status in ("running", "pending"):
-            return "⏳ Running"
-        return "⛔ Cancelled" if status == "cancelled" else "❌ Failed"
-    if output.exists() and not run.get("forcerun"):
-        return "✅ Done (already up to date)"
-    if status in ("running", "pending"):
-        return "🕒 Queued"
-    return "⛔ Cancelled" if status == "cancelled" else "❌ Failed"
+def h2_statuses(traits: list, run: dict, status: str) -> dict:
+    """{trait: status} within an h2 run (output: the trait's LDSC log, observed or liability scale)."""
+    return job_statuses(run, status, {trait: H2_DIR / f"{trait}.log" for trait in traits}, "h2")
 
 
 def h2_monitor() -> None:
@@ -968,7 +958,8 @@ def h2_monitor() -> None:
 
     status = run_status(run)
     traits = h2_run_traits(run)
-    states = [h2_trait_status(trait, run, status) for trait in traits]
+    trait_states = h2_statuses(traits, run, status)
+    states = [trait_states[trait] for trait in traits]
     n_done = sum(state.startswith("✅") for state in states)
     box_state = "running" if status in ("running", "pending") else "complete" if status == "succeeded" else "error"
     with st.status(
