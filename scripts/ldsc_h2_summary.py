@@ -59,6 +59,10 @@ RATIO_NOTE_RE = re.compile(r"^(Ratio < 0 \(usually indicates GC correction\)|Rat
 SNPS_RE = re.compile(r"After merging with regression SNP LD, (\d+) SNPs remain")
 CALL_FLAG_RE = re.compile(r"^--(samp-prev|pop-prev|intercept-h2) (\S+)", re.M)
 MUNGE_N_RE = re.compile(r"^--(N-col|N) (\S+)", re.M)
+# munge_sumstats.py log: "N:\tSample size" etc. under "Interpreting column names as follows:",
+# and "Using N = ..." only when it actually applied --N (it ignores --N if the GWAS has N columns)
+MUNGE_N_COLUMN_RE = re.compile(r"^(\S+):\s+(?:Sample size|Number of cases|Number of controls)\s*$", re.M)
+MUNGE_N_APPLIED_RE = re.compile(r"^Using N = ", re.M)
 
 
 def _to_float(token) -> float:
@@ -137,9 +141,11 @@ def liability_factor(samp_prev: float, pop_prev: float) -> float:
 
 
 def munge_n_source(munge_log: Path) -> Tuple[str, str]:
-    """How a trait's munged N was set, from its munge_sumstats.py log Call.
+    """How a trait's munged N was set, from its munge_sumstats.py log (Call block and column use).
 
     Returns (kind, detail) with kind in: effective, half_effective, total, manual, unknown.
+    A manual --N is reported only if LDSC applied it: munge_sumstats.py ignores --N when the GWAS
+    has its own N / N_CAS / N_CON columns, and then the munged N is the file's (total) sample size.
     """
     text = munge_log.read_text(encoding="utf-8", errors="replace") if munge_log.exists() else ""
     match = MUNGE_N_RE.search(text)
@@ -147,7 +153,11 @@ def munge_n_source(munge_log: Path) -> Tuple[str, str]:
         return "unknown", "no N flag found in the munge log"
     flag, value = match.groups()
     if flag == "N":
-        return "manual", f"manual N = {_to_float(value):,.0f}"
+        manual = f"manual N = {_to_float(value):,.0f}"
+        n_columns = MUNGE_N_COLUMN_RE.findall(text)
+        if n_columns and not MUNGE_N_APPLIED_RE.search(text):
+            return "total", f"GWAS column(s) {', '.join(n_columns)}; {manual} was ignored by LDSC"
+        return "manual", manual
     if "half" in value.lower():
         return "half_effective", f"column {value}"
     if "eff" in value.lower():

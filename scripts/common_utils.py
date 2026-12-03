@@ -450,6 +450,20 @@ def read_gwas_header(gwas_path: Union[str, Path]) -> List[str]:
         return f.readline().strip().split()
 
 
+# Column names munge_sumstats.py reads as sample sizes by default (its default_cnames mapping to N,
+# N_CAS and N_CON), compared after its clean_header(): upper case, '-' and '.' -> '_'.
+LDSC_DEFAULT_N_COLUMNS: Set[str] = {
+    "N", "WEIGHT",
+    "NCASE", "CASES_N", "N_CASE", "N_CASES", "N_CAS",
+    "N_CONTROLS", "N_CON", "NCONTROL", "CONTROLS_N", "N_CONTROL",
+}
+
+
+def ldsc_n_columns(header: Sequence[str]) -> List[str]:
+    """Header columns munge_sumstats.py would use as N / N_CAS / N_CON."""
+    return [c for c in header if c.upper().replace("-", "_").replace(".", "_") in LDSC_DEFAULT_N_COLUMNS]
+
+
 def detect_n_column(header: Sequence[str]) -> Optional[str]:
     """First sample-size column in `header` matching MUNGE_N_ALIASES, or None."""
     return next((c for c in MUNGE_N_ALIASES if c in header), None)
@@ -462,6 +476,10 @@ def munge_column_flags(
 
     Sample size precedence: manual N (--N) > N column override > auto-detected N column.
     Empty strings / None mean "not set". Raises ValueError with a readable message.
+
+    munge_sumstats.py applies --N only when the data has no N column, and it picks up N / N_CAS /
+    N_CON-type columns by default; so a manual N also passes --ignore for those columns, or LDSC
+    would silently keep the file's (total) N.
     """
     flags: List[str] = []
     for ldsc_arg, possible_names in MUNGE_ALIASES.items():
@@ -477,6 +495,9 @@ def munge_column_flags(
         if n_value <= 0:
             raise ValueError(f"Manual N must be positive, got {n_override}.")
         flags += ["--N", str(int(n_value)) if n_value.is_integer() else repr(n_value)]
+        file_n_columns = ldsc_n_columns(header)
+        if file_n_columns:
+            flags += ["--ignore", ",".join(file_n_columns)]
     elif n_col_override not in (None, ""):
         if n_col_override not in header:
             raise ValueError(f"N column '{n_col_override}' is not in header {list(header)}.")
