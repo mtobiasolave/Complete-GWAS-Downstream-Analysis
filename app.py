@@ -9,7 +9,6 @@ Run from the repository root with snakemake9_env activated:
     streamlit run app.py
 """
 
-import gzip
 import json
 import os
 import re
@@ -32,6 +31,7 @@ from common_utils import (  # noqa: E402
     detect_n_column,
     discover_gwas,
     munge_column_flags,
+    open_text_auto,
     read_gwas_header,
 )
 from ldsc_rg_summary import (  # noqa: E402
@@ -711,8 +711,7 @@ def munged_inventory(signature: tuple) -> pd.DataFrame:
 
 
 def file_head(path: Path, n_lines: int = 5) -> str:
-    open_fn = gzip.open if path.suffix == ".gz" else open
-    with open_fn(path, "rt", encoding="utf-8", errors="replace") as f:
+    with open_text_auto(path) as f:
         return "".join(line for _, line in zip(range(n_lines), f))
 
 
@@ -1326,10 +1325,15 @@ with tab_munge:
     )
     if not munge_script.is_file():
         st.error(f"LDSC munge script not found: `{ldsc_cfg.get('munge_script')}` (config `ldsc.munge_script`).")
-    elif "usecols=list(cname_translation.keys())" not in munge_script.read_text(encoding="utf-8", errors="replace"):
+    elif not all(
+        fix in munge_script.read_text(encoding="utf-8", errors="replace")
+        # Python 3 fixes of the patch: chunked reading, and text-mode header reading of .gz/.bgz GWAS
+        for fix in ("usecols=list(cname_translation.keys())", "with openfunc(fh, 'rt') as f:")
+    ):
         st.warning(
-            "This LDSC copy looks unpatched for Python 3. Apply the bundled fixes with "
-            "`git -C ../ldsc apply \"$PWD/patches/ldsc_python3.patch\"` (run from the repository root)."
+            "This LDSC copy looks unpatched (or has an older version of the patch) for Python 3. Apply the "
+            "bundled fixes with `git -C ../ldsc apply \"$PWD/patches/ldsc_python3.patch\"` (run from the "
+            "repository root; if an older version is applied, first undo it with `git -C ../ldsc checkout -- .`)."
         )
 
     include_munged = st.checkbox("Include already munged traits (re-munge)", key="munge_include_done")
