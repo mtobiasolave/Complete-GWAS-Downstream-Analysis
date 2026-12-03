@@ -119,10 +119,20 @@ index 5bd6a1c..33d7ff9 100644
  
  
 diff --git a/munge_sumstats.py b/munge_sumstats.py
-index 3605dec..bbe4ef7 100755
+index 3605dec..7030078 100755
 --- a/munge_sumstats.py
 +++ b/munge_sumstats.py
-@@ -228,10 +228,10 @@ def parse_dat(dat_gen, convert_colname, merge_alleles, log, args):
+@@ -122,7 +122,8 @@ numeric_cols = ['P', 'N', 'N_CAS', 'N_CON', 'Z', 'OR', 'BETA', 'LOG_ODDS', 'INFO
+ def read_header(fh):
+     '''Read the first line of a file and returns a list with the column names.'''
+     (openfunc, compression) = get_compression(fh)
+-    return [x.rstrip('\n') for x in openfunc(fh).readline().split()]
++    with openfunc(fh, 'rt') as f:
++        return [x.rstrip('\n') for x in f.readline().split()]
+ 
+ def get_cname_map(flag, default, ignore):
+     '''
+@@ -228,10 +229,10 @@ def parse_dat(dat_gen, convert_colname, merge_alleles, log, args):
          sys.stdout.write('.')
          tot_snps += len(dat)
          old = len(dat)
@@ -136,7 +146,7 @@ index 3605dec..bbe4ef7 100755
  
          wrong_types = [c for c in dat.columns if c in numeric_cols and not np.issubdtype(dat[c].dtype, np.number)]
          if len(wrong_types) > 0:
-@@ -662,7 +662,7 @@ def munge_sumstats(args, p=True):
+@@ -662,7 +663,7 @@ def munge_sumstats(args, p=True):
              # they're read as floats
              signed_sumstat_cols = [k for k,v in cname_translation.items() if v=='SIGNED_SUMSTAT']
              dat_gen = pd.read_csv(args.sumstats, sep=r'\s+', header=0,

@@ -59,17 +59,30 @@ TISSUE_TYPO_FIXES: Dict[str, str] = {
 
 INVALID_TOKENS: Set[str] = {"", "NA", "NAN", "NONE", "NULL", ".", "<NA>", "NONE_WITHIN_5KB"}
 
-# Recognized GWAS file suffixes, longest first so "_gwas.txt.gz" wins over ".txt.gz"
+# Recognized GWAS file suffixes (gzip/BGZF-compressed or plain), stripped to give the trait name.
+# Order matters twice: the first suffix a file name ends with is stripped (so "_gwas.txt.gz" wins
+# over ".txt.gz" and ".gz"), and when several files give the same trait, the file whose suffix comes
+# first is used (a compressed "_gwas" file over its plain copy, as before).
 GWAS_SUFFIXES: Tuple[str, ...] = (
     "_gwas.txt.gz",
     "_gwas.tsv.gz",
+    "_gwas.txt.bgz",
+    "_gwas.tsv.bgz",
     "_gwas.txt",
     "_gwas.tsv",
+    "_gwas.gz",
+    "_gwas.bgz",
+    ".sumstats.gz",
     ".txt.gz",
     ".tsv.gz",
+    ".txt.bgz",
+    ".tsv.bgz",
     ".txt",
     ".tsv",
+    ".gz",
+    ".bgz",
 )
+GZIP_MAGIC = b"\x1f\x8b"
 
 
 def normalize_tissues(tissues_arg: Optional[Sequence[str]] = None) -> List[str]:
@@ -87,28 +100,51 @@ def normalize_tissues(tissues_arg: Optional[Sequence[str]] = None) -> List[str]:
 # 2. GWAS Discovery, File & String Normalization Helpers
 # =====================================================================
 
+def split_gwas_name(file_name: str) -> Optional[Tuple[str, int]]:
+    """(trait name, rank of the stripped suffix in GWAS_SUFFIXES), or None if not a GWAS file name."""
+    for rank, suf in enumerate(GWAS_SUFFIXES):
+        if file_name.endswith(suf):
+            trait_name = file_name[: -len(suf)]
+            return (trait_name, rank) if trait_name else None
+    return None
+
+
 def discover_gwas(raw_dir: Union[str, Path] = "data/raw_data") -> Dict[str, str]:
-    """Map each trait name to its GWAS file path (POSIX-style, as given) in `raw_dir`."""
+    """Map each trait name to its GWAS file path (POSIX-style, as given) in `raw_dir`.
+
+    One entry per trait: if both e.g. `T_gwas.txt` and `T_gwas.txt.gz` exist, the file whose
+    suffix comes first in GWAS_SUFFIXES is used (here the .gz), whatever the directory order.
+    """
     raw_dir = Path(raw_dir)
-    discovered: Dict[str, str] = {}
+    ranked: Dict[str, Tuple[int, str]] = {}
     if not raw_dir.is_dir():
-        return discovered
+        return {}
     for fpath in sorted(raw_dir.iterdir()):
         if fpath.name.startswith(".") or not fpath.is_file():
             continue
-        for suf in GWAS_SUFFIXES:
-            if fpath.name.endswith(suf):
-                trait_name = fpath.name[: -len(suf)]
-                if trait_name:
-                    discovered[trait_name] = fpath.as_posix()
-                break
-    return discovered
+        parsed = split_gwas_name(fpath.name)
+        if parsed is None:
+            continue
+        trait_name, rank = parsed
+        if trait_name not in ranked or rank < ranked[trait_name][0]:
+            ranked[trait_name] = (rank, fpath.as_posix())
+    return {trait: path for trait, (_, path) in ranked.items()}
 
 
-def is_gzipped(filepath: str) -> bool:
-    """Check if a file is gzip-compressed by inspecting its first two magic bytes."""
+def is_gzipped(filepath: Union[str, Path]) -> bool:
+    """Check if a file is gzip-compressed (.gz or BGZF .bgz) from its first two magic bytes."""
     with open(filepath, "rb") as f:
-        return f.read(2) == b"\x1f\x8b"
+        return f.read(2) == GZIP_MAGIC
+
+
+def open_text_auto(filepath: Union[str, Path]):
+    """Open a plain, gzip or BGZF file for streaming text reads (UTF-8, undecodable bytes replaced).
+
+    Compression is detected from the magic bytes, not the extension, so a misnamed file still works;
+    nothing is decompressed to disk (gzip.open also reads BGZF's concatenated gzip members).
+    """
+    open_fn = gzip.open if is_gzipped(filepath) else open
+    return open_fn(filepath, "rt", encoding="utf-8", errors="replace")
 
 
 def standardize_chr(chr_input: Union[pd.Series, str, int]) -> Union[pd.Series, str]:
@@ -184,11 +220,10 @@ def extract_matching_gwas_rows(
     Returns:
         (header_line, matched_lines, matched_snps_set)
     """
-    open_fn = gzip.open if is_gzipped(gwas_path) else open
     matched_lines: List[str] = []
     matched_snps: Set[str] = set()
 
-    with open_fn(gwas_path, "rt", encoding="utf-8", errors="replace") as f:
+    with open_text_auto(gwas_path) as f:
         header_line = f.readline()
         if not header_line:
             raise ValueError(f"GWAS file is empty: {gwas_path}")
@@ -410,9 +445,8 @@ MUNGE_N_ALIASES: List[str] = ["N", "n", "N_eff", "Neff", "N_EFF", "N_TOTAL", "We
 
 
 def read_gwas_header(gwas_path: Union[str, Path]) -> List[str]:
-    """Return the whitespace-split header of a plain or gzipped GWAS file."""
-    open_fn = gzip.open if is_gzipped(str(gwas_path)) else open
-    with open_fn(gwas_path, "rt", encoding="utf-8", errors="replace") as f:
+    """Return the whitespace-split header of a plain, gzip or BGZF GWAS file (first line only)."""
+    with open_text_auto(gwas_path) as f:
         return f.readline().strip().split()
 
 
