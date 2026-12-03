@@ -1682,8 +1682,10 @@ with tab_h2:
         if liability and h2_traits:
             st.info(
                 "**Sample prevalence (`--samp-prev`)**: use **0.5** when the trait was munged with an "
-                "**effective N** (sum of effective sample sizes, e.g. `Neff`), as recommended by Grotzinger et al. "
-                "(2023, *Biological Psychiatry*). Otherwise use the GWAS case fraction, cases / (cases + controls). "
+                "**effective N** (sum of effective sample sizes: an `Neff` column, or a manual N that is a "
+                "pre-calculated N_eff), as recommended by Grotzinger et al. (2023, *Biological Psychiatry*). "
+                "With a total N (cases + controls) use the GWAS case fraction, cases / (cases + controls). "
+                "The **N at munge** column shows the N LDSC actually used. "
                 "**Population prevalence (`--pop-prev`)**: lifetime prevalence of the disorder. Leave both empty for "
                 "a trait to keep it on the observed scale."
             )
@@ -1728,10 +1730,17 @@ with tab_h2:
                     continue
                 h2_prevalence[t] = {"pop_prev": "" if pop is None else pop, "samp_prev": "" if samp is None else samp}
                 kind, detail = n_sources[t]
-                if samp == 0.5 and kind in ("total", "manual"):
+                if samp == 0.5 and kind == "total":
                     st.warning(
-                        f"**{t}** was munged with {detail} ({kind}); P = 0.5 is only appropriate with an effective N. "
-                        "Use the GWAS case fraction, or re-munge with an effective-N column."
+                        f"**{t}** was munged with a total N ({detail}); P = 0.5 is only appropriate with an "
+                        "effective N. Use the GWAS case fraction, or re-munge with an effective N."
+                    )
+                elif samp is not None and kind == "manual":
+                    # A constant manual N can be either kind of N; only the user knows which
+                    st.info(
+                        f"**{t}** was munged with a {detail}. P = 0.5 is correct if this manual N is an "
+                        "**effective N** (N_eff, e.g. summed per-cohort 4 / (1/cases + 1/controls)); use the GWAS "
+                        "case fraction, cases / (cases + controls), only if it is the **total** sample size."
                     )
                 elif samp is not None and kind == "half_effective":
                     st.warning(
