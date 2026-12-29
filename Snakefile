@@ -27,8 +27,8 @@ workdir: workflow.basedir
 
 sys.path.insert(0, str(Path(workflow.basedir) / "scripts"))
 from common_utils import discover_gwas, munge_column_flags, read_gwas_header
-from ldsc_rg_summary import pair_stem, rg_pairs
-from ldsc_h2_summary import h2_flags
+from ldsc_rg_summary import pair_stem, rg_pairs, write_summary as write_rg_summary
+from ldsc_h2_summary import h2_flags, write_summary as write_h2_summary
 
 # Load configuration file (merges local overrides if config_local.yaml exists)
 configfile: "config.yaml"
@@ -178,10 +178,10 @@ rule rg_summary:
         rg_summary_inputs
     output:
         "results/ldsc_rg/rg_summary.tsv"
-    shell:
-        """
-        {PYTHON} scripts/ldsc_rg_summary.py --logs {input} --alpha {FDR_ALPHA} --output {output}
-        """
+    # In-process, not a shell command: one log path per pair grows quadratically with the traits, and
+    # 210 pairs (21 traits) already exceed cmd.exe's 8,191-character command line on Windows
+    run:
+        write_rg_summary(list(input), FDR_ALPHA, output[0])
 
 # ------------------------------------------------------------------------------
 # SNP Heritability (h2) with LDSC ldsc.py --h2 (Per Trait)
@@ -223,10 +223,9 @@ rule h2_summary:
         h2_summary_inputs
     output:
         "results/ldsc_h2/h2_summary.tsv"
-    shell:
-        """
-        {PYTHON} scripts/ldsc_h2_summary.py --logs {input} --output {output}
-        """
+    # In-process for the same reason as rg_summary (no command-line length limit on the trait count)
+    run:
+        write_h2_summary(list(input), output[0])
 
 # ------------------------------------------------------------------------------
 # Step A1: DNA ASM Tag SNP Overlap with GWAS + BH FDR, then LD-Proxy Expansion (Per-Trait)

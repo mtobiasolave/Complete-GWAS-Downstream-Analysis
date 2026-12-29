@@ -266,21 +266,27 @@ def summarize(log_paths: Sequence) -> pd.DataFrame:
     return df.sort_values("Trait").reset_index(drop=True)
 
 
+def write_summary(log_paths: Sequence, output: str) -> pd.DataFrame:
+    """Summarize `log_paths` and write the TSV. Called in-process by the Snakefile (rule h2_summary),
+    so the number of traits is never limited by the command-line length (8,191 characters in cmd.exe)."""
+    summary = summarize(log_paths)
+    os.makedirs(os.path.dirname(output) or ".", exist_ok=True)
+    summary.to_csv(output, sep="\t", index=False, na_rep="NA")
+    n_estimated = int(summary["h2 (observed)"].notna().sum())
+    n_liability = int((summary["Scale"] == "Liability").sum())
+    print(
+        f"[ldsc_h2_summary] {len(summary):,} traits ({n_estimated:,} with an h2 estimate, "
+        f"{n_liability:,} on the liability scale) -> {output}"
+    )
+    return summary
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Summarize LDSC --h2 logs (observed & liability scale).")
     parser.add_argument("--logs", nargs="*", default=[], help="results/ldsc_h2/{trait}.log files")
     parser.add_argument("--output", "-o", required=True, help="Output TSV (results/ldsc_h2/h2_summary.tsv)")
     args = parser.parse_args()
-
-    summary = summarize(args.logs)
-    os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
-    summary.to_csv(args.output, sep="\t", index=False, na_rep="NA")
-    n_estimated = int(summary["h2 (observed)"].notna().sum())
-    n_liability = int((summary["Scale"] == "Liability").sum())
-    print(
-        f"[ldsc_h2_summary] {len(summary):,} traits ({n_estimated:,} with an h2 estimate, "
-        f"{n_liability:,} on the liability scale) -> {args.output}"
-    )
+    write_summary(args.logs, args.output)
 
 
 if __name__ == "__main__":
