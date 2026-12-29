@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import zlib
 from datetime import datetime
 from pathlib import Path
 
@@ -58,6 +59,7 @@ import job_status  # noqa: E402
 import snp_effects  # noqa: E402
 from rg_matrix import lower_triangle  # noqa: E402
 from gwas_preview import PREVIEW_ROWS, preview_gwas  # noqa: E402
+from upset_plot import clean_items, compute_upset, trait_item_sets, upset_figure  # noqa: E402
 
 RUNS_DIR = ROOT / "logs" / "runs"
 # SNP effect inspector (DNA & RNA tabs): per-trait raw GWAS extracts, harmonized in snp_effects.py
@@ -505,6 +507,93 @@ def show_table(df: pd.DataFrame, columns: list, file_name: str, key: str) -> Non
         file_name=file_name,
         mime="text/tab-separated-values",
         key=f"{key}_download",
+    )
+
+
+UPSET_SORTS = {"Size (largest first)": "size", "Degree (most traits first)": "degree"}
+
+
+def upset_section(view: pd.DataFrame, prefix: str, traits: list, gene_sets: dict, snp_columns: list) -> None:
+    """Interactive UpSet plot of the SNPs (or genes) of a filtered Step 2 table across the selected traits,
+    plus an inspector listing the members of one intersection. Widget keys: {prefix}_upset_*.
+
+    gene_sets: {label: gene cells aligned with `view`}; snp_columns: member table columns for SNPs.
+    """
+    st.subheader("Cross-trait overlap (UpSet)")
+    c_entity, c_degree, c_top, c_sort = st.columns([1.1, 1, 1.3, 1.3])
+    entity = c_entity.radio("Count", ["SNPs", "Genes"], horizontal=True, key=f"{prefix}_upset_entity")
+    max_degree = max(len(traits), 2)
+    degree_key = f"{prefix}_upset_min_degree"
+    if degree_key in st.session_state:   # the trait selection may have shrunk since the last run
+        st.session_state[degree_key] = min(max(int(st.session_state[degree_key] or 2), 1), max_degree)
+        min_degree = c_degree.number_input("Min. traits per intersection", 1, max_degree, step=1, key=degree_key,
+                                           help="2 keeps cross-trait overlaps only; 1 adds single-trait items.")
+    else:
+        min_degree = c_degree.number_input("Min. traits per intersection", 1, max_degree, 2, step=1, key=degree_key,
+                                           help="2 keeps cross-trait overlaps only; 1 adds single-trait items.")
+    min_degree = int(min_degree)
+    top_n = c_top.slider("Top intersections", 5, 40, 20, key=f"{prefix}_upset_top_n")
+    sort_by = UPSET_SORTS[c_sort.selectbox("Sort by", list(UPSET_SORTS), key=f"{prefix}_upset_sort")]
+
+    if entity == "Genes":
+        names = list(gene_sets)
+        name = st.selectbox("Gene set", names, key=f"{prefix}_upset_gene_set") if len(names) > 1 else names[0]
+        cells, item_label, unit = gene_sets[name], "genes", "gene"
+    else:
+        cells, item_label, unit = view["SNP"], "SNPs", "SNP"
+
+    sets = trait_item_sets(zip(view["TRAIT_LIST"], cells), traits)
+    if not any(sets.values()):
+        if entity == "Genes":
+            st.info("No gene annotations for the SNPs shown (this gene set is empty, or the annotation step "
+                    "has not been run yet). Switch to **SNPs**, or pick another gene set.")
+        else:
+            st.info("No SNPs to plot: select at least one trait and loosen the filters above.")
+        return
+    data = compute_upset(sets, min_degree=min_degree, sort_by=sort_by, top_n=top_n)
+    if not data.intersections:
+        st.info(f"No {unit} is shared by ≥ {min_degree} of the selected traits. "
+                "Lower **Min. traits per intersection** (1 shows single-trait items).")
+        return
+
+    basis = ("A gene counts for a trait when at least one of its SNPs shown above is BH-significant there. "
+             if entity == "Genes" else "")
+    st.caption(
+        f"Built from the table above (its trait selection and filters). Each {unit} is counted once, in the "
+        f"exact combination of selected traits where it is present. {basis}"
+        f"Showing {len(data.intersections)} of {data.n_matching:,} intersections with ≥ {min_degree} "
+        f"traits · {data.n_items:,} {item_label} in total."
+        + (f" No {item_label} for: {', '.join(data.empty_traits)}." if data.empty_traits else "")
+    )
+    st.plotly_chart(upset_figure(data, item_label, NAV_ACCENT), width="stretch", key=f"{prefix}_upset_chart")
+
+    # Intersection inspector
+    # The key carries a checksum of the plotted intersections, so a new list (other gene set, filters,
+    # sort or top N) starts a fresh selectbox instead of keeping a selection that no longer exists
+    labels = [x.label(item_label) for x in data.intersections]
+    inspect_key = f"{prefix}_upset_inspect_{zlib.crc32(chr(31).join(labels).encode('utf-8')):08x}"
+    chosen = data.intersections[labels.index(st.selectbox("Inspect intersection", labels, key=inspect_key))]
+    members = set(chosen.items)
+    if entity == "Genes":
+        snps_of = {}
+        for snp, cell in zip(view["SNP"], cells):
+            for gene in clean_items(cell) & members:
+                snps_of.setdefault(gene, set()).add(snp)
+        table = pd.DataFrame({
+            "Gene": chosen.items,
+            "N SNPs": [len(snps_of.get(g, ())) for g in chosen.items],
+            "SNPs": [", ".join(sorted(snps_of.get(g, ()))) for g in chosen.items],
+        })
+    else:
+        table = view.loc[view["SNP"].isin(members), snp_columns].sort_values("SNP")
+    st.dataframe(table, hide_index=True, width="stretch", height=min(38 + 35 * len(table), 360),
+                 column_config=COLUMN_CONFIG)
+    st.download_button(
+        f"⬇️ Export these {len(table):,} {item_label} (TSV)",
+        table.to_csv(sep="\t", index=False).encode("utf-8"),
+        file_name=f"{prefix}_upset_{chosen.degree}traits_{len(table)}{item_label}.tsv",
+        mime="text/tab-separated-values",
+        key=f"{prefix}_upset_download",
     )
 
 
@@ -1560,6 +1649,17 @@ with tab_dna:
             "pleiotropy_dna_filtered.tsv",
             "dna",
         )
+        with st.container(border=True):
+            upset_section(
+                dna_view, "dna", st.session_state.get("dna_traits", []),
+                {
+                    "Concordant genes (CpG gene = GTEx brain eQTL gene)": dna_view["CONCORDANT_GENES"],
+                    "CpG genes (TSS ≤ 5 kb)": dna_view["CPG_GENES_5KB"],
+                    "GTEx brain eQTL genes": dna_view["GTEX_BRAIN_GENES"],
+                },
+                ["SNP", "TRAITS_PRESENT", "CONCORDANT", "CONCORDANT_GENES", "CPG_GENES_5KB",
+                 "GTEX_BRAIN_GENES", "MIN_FDR_BH"],
+            )
         snp_effect_inspector(dna_view, "dna", rna_snps, "RNA", effect_universe, effect_traits, gwas_files)
 
     next_step_footer(TAB_DNA, 'check the RNA m6A track, or move on to LDSC munging once the overlap results look right.')
@@ -1600,6 +1700,12 @@ with tab_rna:
             "pleiotropy_rna_filtered.tsv",
             "rna",
         )
+        with st.container(border=True):
+            upset_section(
+                rna_view, "rna", st.session_state.get("rna_traits", []),
+                {"Genes containing the SNP": rna_view["GENES"]},
+                ["SNP", "GENES", "TRAITS_PRESENT", "MIN_FDR_BH"],
+            )
         snp_effect_inspector(rna_view, "rna", dna_snps, "DNA", effect_universe, effect_traits, gwas_files)
 
     next_step_footer(TAB_RNA, 'compare the SNPs shared by both tracks, or move on to LDSC munging.')
@@ -1634,6 +1740,21 @@ with tab_multi:
                 "multiomics_overlap_filtered.tsv",
                 "multi",
             )
+            # RNA genes come from the RNA table already in memory (load_multiomics keeps DNA genes only)
+            rna_genes_of = (dict(zip(rna_table["SNP"], rna_table["GENES"]))
+                            if rna_table is not None and "GENES" in rna_table.columns else {})
+            with st.container(border=True):
+                upset_section(
+                    multi_view, "multiomics", st.session_state.get("multi_traits", []),
+                    {
+                        "Concordant genes (CpG gene = GTEx brain eQTL gene)": multi_view["CONCORDANT_GENES"],
+                        "CpG genes (TSS ≤ 5 kb)": multi_view["CPG_GENES_5KB"],
+                        "GTEx brain eQTL genes": multi_view["GTEX_BRAIN_GENES"],
+                        "RNA m6A genes (SNP inside the gene)": multi_view["SNP"].map(rna_genes_of).fillna(""),
+                    },
+                    ["SNP", "TRAITS_DNA", "TRAITS_RNA", "CONCORDANT_GENES", "CPG_GENES_5KB",
+                     "GTEX_BRAIN_GENES", "MIN_FDR_BH_DNA", "MIN_FDR_BH_RNA"],
+                )
 
     next_step_footer(TAB_MULTI, "munge the selected traits' summary statistics for LDSC.")
 
