@@ -1,24 +1,35 @@
 # Complete-GWAS-Downstream-Analysis
 
-An automated Snakemake pipeline that overlaps psychiatric and behavioral GWAS summary statistics with two functional methylation variant panels, **DNA allele-specific methylation (DNA ASM)** and **RNA m6A methylation**, and identifies cross-trait pleiotropic loci. A Streamlit app (`app.py`) configures and launches runs (locally or on Slurm) and explores the results.
+An automated Snakemake pipeline with an interactive Streamlit dashboard for the downstream analysis of psychiatric and behavioral GWAS summary statistics:
 
-Multiple testing is controlled with **Benjamini-Hochberg FDR at 5%**, applied per trait. DNA ASM: one test per tag SNP (a tag absent from the GWAS is tested via its highest-LD proxy, `dna.tag_fallback`), and every LD proxy of a significant tag is retained, even if absent from the GWAS. RNA m6A: across the reference SNPs found in that trait's GWAS.
+1. **Methylation overlap and pleiotropy (hg19 / GRCh37).** GWAS SNPs are overlapped with two functional methylation variant panels:
+   - **DNA allele-specific methylation (DNA ASM)** tag SNPs and their LD proxies, annotated with CpG-proximal genes and GTEx v10 brain eQTL genes.
+   - **RNA m6A methylation** SNPs, annotated with the genes they fall inside.
+
+   Both tracks give cross-trait pleiotropy tables.
+2. **LDSC.** Summary statistics are munged with LDSC, then used for univariate **SNP heritability (h²)** and pairwise **genetic correlations (r<sub>g</sub>)**.
+
+Multiple testing is controlled with **Benjamini-Hochberg FDR at 5%**:
+- **Per trait, in both methylation tracks.** DNA ASM uses one test per tag SNP; a tag absent from the GWAS is tested via its highest-LD proxy (`dna.tag_fallback`), and every LD proxy of a significant tag is kept, even if absent from the GWAS. RNA m6A tests the reference SNPs found in that trait's GWAS.
+- **Across the trait pairs (r<sub>g</sub>) or traits (h²)** shown in the dashboard.
+
+The dashboard (`app.py`) launches runs, locally or on a Slurm cluster, and explores every result. The pipeline also runs from the command line.
 
 ---
 
-## Workflow Overview
+## Workflow
 
 ```text
-GWAS summary statistics (data/raw_data/*_gwas.txt)
+GWAS summary statistics (data/raw_data/: plain, .gz or .bgz)
   │
-  ├──► Track A: DNA Methylation (DNA ASM tag SNPs & LD proxies with CpG annotations)
+  ├──► Track A: DNA methylation (DNA ASM tag SNPs & LD proxies with CpG annotations)
   │      A1 overlap_dna_asm.py         Tag SNPs x GWAS + BH FDR 5%, then expand significant tags to LD proxies
   │      A2 map_cpg_tss.py             CpG -> genes with TSS within 5 kb (hg19, GENCODE v19)
   │      A3 lookup_gtex_brain_eqtls.py GTEx v10 eQTL target genes, 13 brain regions (significant SNPs only)
   │      A4 compare_tss_gtex.py        Concordance: CpG-proximal gene == GTEx brain eQTL gene
   │      A5 pleiotropy.py --mode dna   results/dna/pleiotropy_dna.tsv
   │
-  ├──► Track B: RNA Methylation (RNA m6A SNP list)
+  ├──► Track B: RNA methylation (RNA m6A SNP list)
   │      B1 overlap_rna_m6a.py         Overlap reference SNPs with GWAS + BH FDR 5%
   │      B2 annotate_rna_genes.py      Genes each significant SNP falls inside (UCSC hg19 GENCODE V19 or Ensembl GRCh37)
   │      B3 pleiotropy.py --mode rna   results/rna/pleiotropy_rna.tsv
@@ -35,55 +46,75 @@ GWAS summary statistics (data/raw_data/*_gwas.txt)
          ldsc_h2_summary.py            results/ldsc_h2/h2_summary.tsv (observed & liability h2, SE, Z, P, intercept, ratio)
 ```
 
-A SNP is *present* in a trait when it is BH-significant in that trait. The pleiotropy tables keep every SNP significant in at least one trait; the trait-sharing threshold is applied interactively in the app.
+A SNP is *present* in a trait when it is BH-significant in that trait. The pleiotropy tables keep every SNP significant in at least one trait; the trait-sharing threshold is applied interactively in the dashboard.
 
 | Output | Columns |
 |---|---|
 | `results/dna/pleiotropy_dna.tsv` | `SNP, N_TRAITS, TRAITS_PRESENT, CONCORDANT, CONCORDANT_GENES, CPG_GENES_5KB, GTEX_BRAIN_GENES, CPG_IDS, GTEX_TISSUES, MIN_FDR_BH` |
-| `results/rna/pleiotropy_rna.tsv` | `SNP, GENES, N_TRAITS, TRAITS_PRESENT, MIN_FDR_BH` (`GENES`: overlapping genes, or `intergenic` / `no primary-assembly locus` / `not in dbSNP` (UCSC) / `not in Ensembl` (Ensembl)) |
-| `results/rna/rna_sig_genes.tsv` | One row per BH-significant RNA m6A SNP: `SNP, GENES, ENSEMBL_GENE_IDS, STATUS, CHR, POS` (hg19/GRCh37, 1-based), `CONSEQUENCES, TRANSCRIPT_BIOTYPES, ENSEMBL_RELEASE` (annotation source: `UCSC hg19 GENCODE V19 + <dbSNP track>`, or the Ensembl release number); same columns for both sources |
-| `results/dna/{trait}_overlap_all.tsv` | Every mapping row (tag + LD proxies) of each tested tag with the tag-level `GWAS_P, GWAS_BETA, GWAS_FDR_BH, BH_SIGNIFICANT, TESTED_SNP` and row-level `LD_R2, QUERY_IN_GWAS, QUERY_GWAS_P, QUERY_GWAS_BETA` |
-| `results/rna/{trait}_overlap_bh.tsv` | Every overlapping RNA m6A SNP with the same BH columns |
+| `results/rna/pleiotropy_rna.tsv` | `SNP, GENES, N_TRAITS, TRAITS_PRESENT, MIN_FDR_BH`. `GENES` holds the overlapping genes, or `intergenic` / `no primary-assembly locus` / `not in dbSNP` (UCSC) / `not in Ensembl` (Ensembl) |
+| `results/rna/rna_sig_genes.tsv` | One row per BH-significant RNA m6A SNP: `SNP, GENES, ENSEMBL_GENE_IDS, STATUS, CHR, POS` (hg19/GRCh37, 1-based), `CONSEQUENCES, TRANSCRIPT_BIOTYPES, ENSEMBL_RELEASE` (annotation source: `UCSC hg19 GENCODE V19 + <dbSNP track>`, or the Ensembl release number). Same columns for both sources |
+| `results/dna/{trait}_overlap_all.tsv` | Every mapping row (tag + LD proxies) of each tested tag. Tag-level: `GWAS_P, GWAS_BETA, GWAS_FDR_BH, BH_SIGNIFICANT, TESTED_SNP`. Row-level: `LD_R2, QUERY_IN_GWAS, QUERY_GWAS_P, QUERY_GWAS_BETA` |
+| `results/rna/{trait}_overlap_bh.tsv` | Every overlapping RNA m6A SNP, with the same BH columns |
 | `results/ldsc_rg/rg_summary.tsv` | `Trait 1, Trait 2, rg, SE, Z, P-value, FDR`, h2 per trait, `gcov_int`, `Note` (why rg is NA) |
 | `results/ldsc_h2/h2_summary.tsv` | `Trait, Scale, h2 (observed), SE (observed), h2 (liability), SE (liability), Z, P-value` (one-sided, h2 > 0), `Pop prev (K), Samp prev (P), Intercept, Intercept SE, Lambda GC, Mean chi2, Ratio, Ratio SE, SNPs, Note` |
 
 ---
 
-## Directory Structure
+## Interactive dashboard
 
-All paths are relative to the repository root, so the folder can be moved between a workstation and the HPC unchanged.
-
-```text
-├── app.py                         # Streamlit front-end: run configuration, live progress, result explorer
-├── Snakefile                      # Workflow: targets all / dna / rna
-├── config.yaml                    # Pipeline configuration (HPC defaults)
-├── config_local.yaml              # Optional, git-ignored local overrides (e.g. reduced trait subset)
-├── envs/snakemake9.yaml           # Conda environment (pipeline + app)
-├── profiles/slurm/config.yaml     # Snakemake 9 Slurm executor profile (partition irbio01)
-├── patches/ldsc_python3.patch     # Python 3 fixes for the sibling ../ldsc repository (CBIIT/ldsc 6c67395)
-├── scripts/
-│   ├── common_utils.py            # GWAS discovery & streaming, BH FDR, HTTP/cache helpers
-│   ├── overlap_dna_asm.py         # A1
-│   ├── map_cpg_tss.py             # A2
-│   ├── lookup_gtex_brain_eqtls.py # A3
-│   ├── compare_tss_gtex.py        # A4
-│   ├── overlap_rna_m6a.py         # B1
-│   ├── annotate_rna_genes.py      # B2
-│   ├── pleiotropy.py              # A5 / B3
-│   ├── ldsc_rg_summary.py         # LDSC --rg log parser, pair selection, BH FDR across pairs
-│   ├── ldsc_h2_summary.py         # LDSC --h2 flags & validation, log parser (observed/liability), summary
-│   ├── run_pipeline.py            # Launcher used by app.py and run_pipeline.sbatch
-│   ├── run_pipeline.sbatch        # Slurm controller job
-│   ├── ldsnps_filtering.py        # Reference builder: Excel -> DNA_ASM_mapping_table.tsv
-│   └── tss_fetching.py            # Reference builder: GENCODE GTF -> gencode_v19_gene_tss.tsv
-├── data/
-│   ├── annotations/               # cpg_coordinates_hg19.tsv, gencode_v19_gene_tss.tsv
-│   ├── methylation/               # DNA_ASM_mapping_table.tsv, RNA_m6A_SNPlist.txt
-│   └── raw_data/                  # GWAS summary statistics (git-ignored)
-├── results/                       # dna/, rna/, munged/, ldsc_rg/ & ldsc_h2/ (+ stdout/ live logs), .cache/ (git-ignored)
-└── logs/                          # runs/ (app & controller logs), munge/ (live munge output), slurm/ (git-ignored)
-../ldsc/                           # Sibling LDSC repository providing munge_sumstats.py and ldsc.py
+```bash
+streamlit run app.py
 ```
+
+A **4-stage roadmap** at the top shows each stage's status (Ready / Partial / Not started). Click a card to jump to its first tab; "Next step" buttons at the bottom of every tab move along the roadmap.
+
+| Stage | Tabs |
+|---|---|
+| 1 · Select Sumstats | 🚀 Pipeline |
+| 2 · DNA / RNA Methylation | 🧬 DNA Methylation · 🔬 RNA Methylation · 🔗 Multi-Omics Overlap |
+| 3 · Munge Sumstats | 🧹 Munge Sumstats |
+| 4 · Heritability & Genetic Correlations | 🌱 Heritability (h²) · 📊 Genetic Correlations (r<sub>g</sub>) |
+
+The **Last run** strip under the tab bar shows the latest run's status, target, engine and progress. **View log** (collapsed by default) shows the live log, and **⛔ Cancel run** stops an active run. The page refreshes the result tables when a run finishes.
+
+- **🚀 Pipeline**
+  - Select traits (every GWAS file found in `data/raw_data/`) and preview the first 10 rows of any raw GWAS file.
+  - Choose the target: Both (DNA + RNA), DNA only or RNA only.
+  - Choose the execution engine: Local, or HPC (Slurm). HPC is preselected when `sbatch` is available.
+  - Press **Run pipeline**. Runs continue in the background, also after closing the browser.
+- **🧬 DNA Methylation, 🔬 RNA Methylation and 🔗 Multi-Omics Overlap** (Multi-Omics lists the SNPs significant in both tracks)
+  - Filter the pleiotropy table by traits counted and a minimum number of shared traits, search by rsID, gene or CpG, and export the filtered table (TSV).
+  - **Cross-trait overlap (UpSet)**, built from the filtered table:
+    - Each SNP or gene is counted once, in the exact combination of selected traits where it is present, with per-trait totals.
+    - Controls: minimum traits per intersection (default 2), number of intersections shown, sort order.
+    - An inspector lists and exports the members of one intersection.
+    - Genes come from the tab's gene columns. DNA: concordant, CpG ≤ 5 kb or GTEx brain eQTL genes. RNA: genes containing the SNP. Multi-Omics: those plus the RNA genes. A gene counts for a trait when at least one of its SNPs is significant there.
+  - **SNP Effect & Direction Inspector** (DNA and RNA tabs): compares a selected SNP's effect across the traits where it is significant.
+    - BETA/OR are harmonized to one reference allele (A1/A2 swaps and strand complements aligned; A/T and C/G SNPs resolved by allele frequency or flagged as strand-ambiguous).
+    - Shows a concordance banner (Risk vs. Protective), a comparison table and a forest plot.
+    - Statistics are read from the raw GWAS files (read-only; each file is read once and cached in `results/.cache/snp_effects/`).
+  - **RNA gene annotation source** (RNA tab): UCSC Genome Browser (hg19 / GENCODE v19, default) or Ensembl REST API (GRCh37). Applies to the next RNA run; the tab shows which source annotated the current table.
+- **🧹 Munge Sumstats**
+  - Select traits to munge (or tick *Include already munged traits*), check the reference alleles file and each trait's sample size (manual N > N column override > detected N column; the resolved LDSC flags are shown), then press **Run Munging**.
+  - Each trait shows Queued / Running / Done with a live log.
+  - The inventory lists `results/munged/` with size, date, SNPs with Z, mean χ² and λGC, plus file previews.
+- **🌱 Heritability (h²)**
+  - Select munged traits (*Select all* for a batch). For case-control traits switch on **Liability scale** and enter the population and sample prevalence (see [liability scale](#heritability-h2-liability-scale)).
+  - **⚙️ Advanced options** sets the intercept: *Free* (LDSC default), *Constrained to 1* or a *Fixed value*.
+  - Traits already computed with the same settings are reused (tick *Re-run* to force).
+  - **Multi-Trait Comparison (Panel):**
+    - A forest plot with 95% CI or ± 1 SE, sortable by h², name or Z.
+    - Traits with BH FDR < 5% across the traits shown are highlighted; h² outside 0–1 is an open diamond; non-converged or invalid-SE traits are listed instead of plotted.
+    - A comparative table with FDR, and TSV export.
+  - **Single Trait Deep-Dive (Target):**
+    - Metric cards and the trait's CI among the others.
+    - An **LDSC diagnostic checklist**: mean χ² ≥ 1.02, intercept ≈ 1 (or lower if GC-corrected), ratio ≈ 0 (10–20% is not uncommon), ≥ 200,000 regression SNPs, 0 ≤ h² ≤ 1. These benchmarks are quoted from the LDSC wiki, which defines no minimum h² Z-score.
+    - The raw LDSC log.
+  - Results computed with settings other than the selected ones are flagged.
+- **📊 Genetic Correlations (r<sub>g</sub>)**
+  - Check the munged-sumstats QC table, choose **All-vs-All Matrix** (N ≥ 2 traits, N(N−1)/2 pairs) or **Target vs. Panel** (one target, K panel traits), then press **Run Genetic Correlation**.
+  - Already computed pairs are reused (tick *Re-run* to recompute), and a status panel shows per-pair progress and a live LDSC log.
+  - Results show a **lower-triangular r<sub>g</sub> heatmap** (each pair once; pairs that are NA or not yet computed keep a tooltip) or a forest plot with 95% CI, plus a table with BH FDR across the pairs on screen (`*` = FDR < 5%) and TSV export.
 
 ---
 
@@ -98,29 +129,118 @@ CONDA_CHANNEL_PRIORITY=strict conda env create -f envs/snakemake9.yaml
 conda activate snakemake9_env
 conda list | grep -c pkgs/main   # expect 0
 ```
-`envs/snakemake9.yaml` pins the versions the pipeline was tested with (Snakemake 9.24, pandas 3.0, Python 3.12). If `pkgs/main` packages still appear, create the environment with `conda create -n snakemake9_env --override-channels -c conda-forge -c bioconda --strict-channel-priority` and the package list from the YAML.
+`envs/snakemake9.yaml` pins the tested versions: Python 3.12, Snakemake 9.24 (+ Slurm executor plugin 2.8), pandas 3.0, Streamlit 1.66, Plotly 7.1. If `pkgs/main` packages still appear, create the environment with `conda create -n snakemake9_env --override-channels -c conda-forge -c bioconda --strict-channel-priority` and the package list from the YAML.
 
-The `munge`, `rg` and `h2` targets also need the sibling LDSC repository (see [LDSC requirements](#ldsc-requirements)) and `data/reference/w_hm3.snplist` plus `data/reference/LDscores/` (git-ignored; copy them separately).
+### LDSC (sibling repository)
+The `munge`, `rg` and `h2` targets use LDSC from a sibling checkout, `../ldsc`, with this repository's Python 3 fixes (`patches/ldsc_python3.patch`, 4 files, including reading `.gz` sumstats). From the repository root:
+```bash
+git clone https://github.com/CBIIT/ldsc.git ../ldsc
+git -C ../ldsc checkout 6c67395      # CBIIT/ldsc base commit the patch applies to
+git -C ../ldsc apply --check "$PWD/patches/ldsc_python3.patch" && git -C ../ldsc apply "$PWD/patches/ldsc_python3.patch"
+```
+(`git -C` resolves relative paths from `../ldsc`, hence `$PWD`.) Keep these local edits in `../ldsc`: do not reset or re-clone it.
+
+### Reference and annotation files
+| Path | Tracked | Used by |
+|---|---|---|
+| `data/methylation/DNA_ASM_mapping_table.tsv`, `RNA_m6A_SNPlist.txt` | yes | Steps A1, B1 |
+| `data/annotations/cpg_coordinates_hg19.tsv`, `gencode_v19_gene_tss.tsv` | yes | Step A2 |
+| `data/annotations/gencode.v19.annotation.gtf_withproteinids` | no | Only to rebuild `gencode_v19_gene_tss.tsv` with `scripts/tss_fetching.py` |
+| `data/reference/w_hm3.snplist`, `data/reference/LDscores/` (1000G HapMap3 LD scores, chr 1–22) | no (copy separately) | `munge`, `rg`, `h2` |
 
 ---
 
-## Usage
+## Input data
 
-### Streamlit app (local or HPC login node)
+- **Location:** GWAS summary statistics go in `data/raw_data/` (git-ignored; set by `raw_data_dir`). Extra files elsewhere can be listed in `gwas_sumstats: {trait: path}`.
+- **Trait names:** taken from the file name minus a recognized suffix: `_gwas.txt(.gz|.bgz)`, `_gwas.tsv(.gz|.bgz)`, `_gwas.gz`, `.sumstats.gz`, `.txt`, `.tsv`, `.gz`, `.bgz`, and their combinations. If a trait has both a plain and a compressed `_gwas` file, the compressed one is used. Trait names must not contain `__`.
+- **Formats:**
+  - Plain, gzip (`.gz`) and BGZF (`.bgz`) files are detected by content, not extension.
+  - The **first line must be the header**, with tab- or space-separated columns.
+  - Comma-separated files and `##` metadata lines are shown by the dashboard preview but not supported by the pipeline steps.
+- **Columns:**
+  - The overlap steps recognize SNP / P / BETA / OR under common names, in any letter case (`rsid`, `MarkerName`, `pval`, `p.value`, `logOR`, …).
+  - Munging recognizes `SNP`/`snp`/`rsID`, `A1`/`allele1`/`effect_allele`, `A2`/`allele2`/`other_allele`, `P`/`p`/`p.value`/`PVAL`, and sample-size columns `N`, `n`, `N_eff`, `Neff`, `N_EFF`, `N_TOTAL`, `NTotal`, `Weight`.
+- **Sample size for munging:** a manual N (Munge tab, or `ldsc.n_override` in `config.yaml`) wins over an N column override (`ldsc.n_col_override`), which wins over the detected column.
+  - A manual N also tells LDSC to ignore the file's N / N_CAS / N_CON columns; without that, LDSC would silently keep the file's N.
+  - h² and r<sub>g</sub> runs reuse each trait's munge-time N automatically, and the h² tab shows which N was used.
+
+### Directory structure
+All paths are relative to the repository root, so the folder can move between a workstation and the HPC unchanged.
+
+```text
+├── app.py                         # Streamlit dashboard
+├── Snakefile                      # Workflow: targets all, dna, rna, munge, rg, h2
+├── config.yaml                    # Pipeline configuration (HPC defaults; every key documented inline)
+├── config_local.yaml              # Optional, git-ignored local overrides (e.g. a trait subset)
+├── envs/snakemake9.yaml           # Conda environment (pipeline + dashboard)
+├── profiles/slurm/config.yaml     # Snakemake 9 Slurm executor profile (partition irbio01)
+├── patches/ldsc_python3.patch     # Python 3 fixes for the sibling ../ldsc repository
+├── AGENTS.md, CLAUDE.md           # Technical reference for AI coding assistants
+├── scripts/
+│   ├── common_utils.py            # GWAS discovery & streaming, column aliases, BH FDR, HTTP/cache helpers
+│   ├── overlap_dna_asm.py         # A1
+│   ├── map_cpg_tss.py             # A2
+│   ├── lookup_gtex_brain_eqtls.py # A3
+│   ├── compare_tss_gtex.py        # A4
+│   ├── pleiotropy.py              # A5 / B3
+│   ├── overlap_rna_m6a.py         # B1
+│   ├── annotate_rna_genes.py      # B2 (--source ucsc | ensembl)
+│   ├── rna_genes_common.py        # B2 shared network & cache code
+│   ├── rna_genes_ucsc.py          # B2 backend: UCSC Genome Browser REST API (hg19)
+│   ├── rna_genes_ensembl.py       # B2 backend: Ensembl VEP REST API (GRCh37)
+│   ├── ldsc_rg_summary.py         # rg pair selection, LDSC log parser, BH FDR across pairs, summary
+│   ├── ldsc_h2_summary.py         # h2 flags & validation, LDSC log parser (observed/liability), summary
+│   ├── job_status.py              # Per-job status of munge/rg/h2 runs (dashboard)
+│   ├── snp_effects.py             # SNP Effect & Direction Inspector (dashboard)
+│   ├── gwas_preview.py            # 10-row raw GWAS preview (dashboard)
+│   ├── rg_matrix.py               # Lower-triangular rg matrix (dashboard)
+│   ├── upset_plot.py              # Cross-trait UpSet plot (dashboard)
+│   ├── run_pipeline.py            # Launcher used by the dashboard and run_pipeline.sbatch
+│   ├── run_pipeline.sbatch        # Slurm controller job
+│   ├── ldsnps_filtering.py        # Reference builder: Excel -> DNA_ASM_mapping_table.tsv
+│   └── tss_fetching.py            # Reference builder: GENCODE GTF -> gencode_v19_gene_tss.tsv
+├── tests/                         # unittest suite (python -m unittest discover -s tests)
+├── data/
+│   ├── annotations/               # CpG coordinates, GENCODE v19 TSS (+ optional GTF)
+│   ├── methylation/               # DNA ASM mapping table, RNA m6A SNP list
+│   ├── reference/                 # LDSC HapMap3 SNP list and LD scores (git-ignored)
+│   └── raw_data/                  # GWAS summary statistics (git-ignored)
+├── results/                       # dna/, rna/, munged/, ldsc_rg/ & ldsc_h2/ (+ stdout/ live logs), .cache/ (git-ignored)
+└── logs/                          # runs/ (dashboard & controller logs), munge/ (live munge output), slurm/ (git-ignored)
+../ldsc/                           # Sibling LDSC repository (munge_sumstats.py, ldsc.py), patched
+```
+
+---
+
+## Running
+
+Always run from the **activated** `snakemake9_env` (`conda activate snakemake9_env`, or `conda run -n snakemake9_env ...`), from the repository root.
+
+### Locally (Windows, macOS, Linux)
 ```bash
+conda activate snakemake9_env
 streamlit run app.py
 ```
-**Methylation tabs:** select traits, target mode (Both / DNA only / RNA only) and execution engine (Local or HPC; HPC is preselected when `sbatch` is available), then press **Run pipeline**. The run continues in the background; the app shows live progress and the log, and refreshes the result tables when it finishes. For RNA runs, **RNA gene annotation source** selects UCSC Genome Browser (hg19 / GENCODE v19, default) or Ensembl REST API (GRCh37). The RNA tab lists each SNP's overlapping gene(s), shows which source annotated the table, and can be searched by rsID or gene. Below the DNA and RNA tables, **SNP effect direction across traits** compares a selected (filtered) SNP's effect size and direction across the traits where it is BH-significant: BETA/OR harmonized to one reference allele (A1/A2 swaps and strand complements aligned, A/T and C/G SNPs resolved by allele frequency or flagged as strand-ambiguous), a concordance banner (Risk vs. Protective), a comparison table and a forest plot. Statistics are read from the raw GWAS files by `scripts/snp_effects.py` (read-only; each trait's file is read once and cached in `results/.cache/snp_effects/`). On the HPC, open the app through SSH port forwarding, e.g. `ssh -L 8502:localhost:8502 user@cluster`.
+- On Windows, use a shell where conda is initialized (e.g. Anaconda Prompt or Git Bash). Calling the environment's `python.exe` directly leaves its DLL folder off `PATH`, and the LDSC regressions (`rg`, `h2`) then crash in NumPy with `Windows fatal exception: code 0xc06d007f`.
+- An optional `.streamlit/config.toml` (git-ignored) can fix the port, e.g. `[server] port = 8502`. The Deploy button is always hidden by the app.
+- **Small system drive (Windows).** Large GWAS files can live on another drive.
+  - Link them in with a directory junction, then remove the junction only with `rmdir`, which leaves the target files untouched. A recursive delete can follow the junction and delete the files themselves.
+    ```bat
+    mklink /J data\raw_data <other-drive>:\sumstats
+    rmdir data\raw_data
+    ```
+  - To keep temporary files off the system drive as well, set them for the session before launching:
+    ```bat
+    set "TEMP=<other-drive>:\tmp" & set "TMP=<other-drive>:\tmp"
+    ```
 
-**🧹 Munge Sumstats tab:** select unmunged traits (or tick *Include already munged traits* to re-munge), check the reference alleles file and the per-trait sample size (manual N > N column override > detected N column; the resolved LDSC flags are shown), then press **Run Munging**. Each trait shows Queued / Running / Done with a live log viewer, and the inventory lists `results/munged/` with size, date, SNPs with Z, mean χ² and λGC, plus file previews.
-
-**📊 Genetic Correlation tab:** check the munged-sumstats QC table (SNPs retained, mean χ², λGC), choose **All-vs-All Matrix** (N ≥ 2 traits, N(N−1)/2 pairs) or **Target vs. Panel** (one target, K panel traits), then press **Run Genetic Correlation**. Already computed pairs are reused (tick *Re-run* to recompute). A status panel shows per-pair progress and a live LDSC log. Results show a symmetric rg heatmap (matrix) or a forest plot with 95% CI (target vs. panel), plus a table with BH FDR computed across the pairs on screen (`*` = FDR < 5%) and a TSV export.
-
-**🌱 Heritability (h²) tab:** select one or more munged traits (*Select all* for a batch). For case-control traits, switch on **Liability scale** and enter each trait's population and sample prevalence in the per-trait table (see [Heritability: liability scale](#heritability-h2-liability-scale)); traits left empty stay on the observed scale. **⚙️ Advanced options** shows the LD reference in use and sets the intercept: *Free* (LDSC default), *Constrained to 1*, or a *Fixed value*. The tab counts the traits already computed with exactly these settings and only re-runs the rest (tick *Re-run* to force). Results offer two views of the selected traits, plus an **Observed / Liability** scale switch when liability results exist:
-- **Multi-Trait Comparison (Panel):** a forest plot of h² with 95% CI or ± 1 SE error bars, sortable by h², trait name or Z; traits with BH FDR < 5% across the traits shown are highlighted, h² outside 0–1 is drawn as an open diamond, and non-converged / invalid-SE traits are listed instead of plotted. Below it, the comparative table (with FDR) and TSV export.
-- **Single Trait Deep-Dive (Target):** metric cards (h², SE, Z, one-sided P, intercept), the trait's 95% CI highlighted among the other selected traits, an **LDSC diagnostic checklist** (mean χ² ≥ 1.02, intercept ≈ 1 or lower if GC-corrected, ratio ≈ 0 with 10–20% not uncommon, ≥ 200,000 regression SNPs, 0 ≤ h² ≤ 1; benchmarks quoted from the LDSC wiki, which defines no minimum h² Z-score), and the raw LDSC log.
-
-Results computed with different settings than selected are flagged.
+### On the HPC (Slurm)
+- **Dashboard:** start it on a login node, pick the **HPC (Slurm)** engine, and open it through SSH port forwarding, e.g. `ssh -L 8502:localhost:8502 <user>@<cluster>`.
+  - Each run is a lightweight controller job (`scripts/run_pipeline.sbatch`, partition `irbio01`) that submits every step as its own Slurm job and survives logouts.
+  - Job states come from the run's Snakemake log, `squeue` and the LDSC logs.
+- **Network:** steps A3 (GTEx) and B2 (UCSC/Ensembl) need outbound internet access on the node that runs them.
+- **Config:** `config_local.yaml` overrides `config.yaml` whenever it is present; don't copy it to the HPC unless you want its settings there.
 
 ### Command line
 ```bash
@@ -144,6 +264,9 @@ snakemake --cores 2 h2 --config traits=A,B 'h2={"traits": ["A", "B"]}'
 # ... A on the liability scale (both prevalences), B observed, intercept fixed at 1
 snakemake --cores 2 h2 --config traits=A,B 'h2={"traits": ["A", "B"], "intercept_h2": 1, "prevalence": {"A": {"pop_prev": 0.01, "samp_prev": 0.5}}}'
 
+# RNA gene annotation with Ensembl instead of UCSC
+snakemake --cores 2 rna --config rna_gene_source=ensembl
+
 # Slurm, directly from the login node
 snakemake --profile profiles/slurm all
 
@@ -152,41 +275,53 @@ mkdir -p logs/runs
 sbatch scripts/run_pipeline.sbatch all SUD2023,BipolarDisorder2024
 ```
 
-### LDSC requirements
-Munging runs `../ldsc/munge_sumstats.py` with the `snakemake9_env` interpreter (validated with pandas 3: Z, alleles and N match the raw sumstats). The sibling LDSC copy must contain the Python 3 fixes; on a fresh machine, from the repository root:
+### Tests
 ```bash
-git clone https://github.com/CBIIT/ldsc.git ../ldsc
-git -C ../ldsc checkout 6c67395      # CBIIT/ldsc base commit the patch applies to
-git -C ../ldsc apply --check "$PWD/patches/ldsc_python3.patch" && git -C ../ldsc apply "$PWD/patches/ldsc_python3.patch"
+python -m unittest discover -s tests
 ```
-(`git -C` resolves relative paths from `../ldsc`, hence `$PWD`.)
+Three live API tests are skipped by default; set `RUN_LIVE_UCSC=1` and/or `RUN_LIVE_ENSEMBL=1` to include them. Two LDSC munge tests also skip when `../ldsc` is missing.
 
-### Heritability (h²): liability scale
-LDSC estimates SNP heritability on the **observed scale**. For a case-control trait it can be transformed to the **liability scale** with two prevalences, which must be given together (both or neither) and each strictly between 0 and 1 (enforced by the app, the Snakefile and LDSC itself):
+---
+
+## Heritability (h²): liability scale
+LDSC estimates SNP heritability on the **observed scale**. For a case-control trait it can be transformed to the **liability scale** with two prevalences, which must be given together (both or neither) and each strictly between 0 and 1 (enforced by the dashboard, the Snakefile and LDSC itself):
 
 - `--pop-prev` (**K**): population (lifetime) prevalence of the disorder.
 - `--samp-prev` (**P**): proportion of cases in the GWAS sample.
   - Use **P = 0.5** when the trait was munged with an **effective sample size** (sum of per-cohort effective N, e.g. a `Neff` / `N_EFF` column), as recommended by Grotzinger et al. (2023, *Biological Psychiatry*) for meta-analysed GWAS.
-  - Otherwise (total N or a manual N of cases + controls) use the actual case fraction, cases / (cases + controls).
-  - The tab shows which N each trait was munged with (from its munge log), pre-fills P = 0.5 for effective-N traits, and warns when P = 0.5 is used with a total N, or when a half effective N (`Neff_half`) was used (which would inflate h² about 2×).
+  - Otherwise (total N, or a manual N of cases + controls) use the actual case fraction, cases / (cases + controls).
+  - The h² tab shows which N each trait was munged with (from its munge log) and pre-fills P = 0.5 for effective-N traits.
+  - It warns when P = 0.5 is used with a total N, or when a half effective N (`Neff_half`) was used, which would inflate h² about 2×.
 
-LDSC prints either the observed or the liability estimate; for liability runs the observed-scale h² is recovered exactly with LDSC's own conversion factor. Z = h² / SE is identical on both scales and the P-value is one-sided (h² > 0). LDSC reports h² and SE with 4 decimals, so Z and P carry that rounding (relevant only for weak signals, Z ≈ 2).
+LDSC prints either the observed or the liability estimate. For liability runs, the observed-scale h² is recovered exactly with LDSC's own conversion factor.
 
-### Configuration fields
-| File | Field | Purpose |
-|---|---|---|
-| `config.yaml` | `h2.traits` | Traits for the `h2` target (set per run by the app or `--config`) |
-| `config.yaml` | `h2.intercept_h2` | Empty = free intercept; a positive value is passed as `--intercept-h2` (1 = constrained) |
-| `config.yaml` | `h2.prevalence` | Optional per-trait defaults `{trait: {pop_prev, samp_prev}}`, pre-filled in the app's liability table |
-| `profiles/slurm/config.yaml` | `set-resources.ldsc_h2` | HPC runtime (30 min) and memory (8 GB) per h2 job |
-| `config_local.yaml` | — | No new keys needed: the LD reference (`ldsc.ld_ref_chr` / `ldsc.w_ld_chr`) is the same relative path on both machines. Any `h2.*` key set here overrides `config.yaml` locally. |
+Z = h² / SE is identical on both scales, and the P-value is one-sided (h² > 0). LDSC reports h² and SE with 4 decimals, so Z and P carry that rounding; this matters only for weak signals (Z ≈ 2).
 
-### Notes
-- Step A3 queries the GTEx Portal API and needs outbound internet access on the node that runs it. Results are cached in `results/.cache/gtex_eqtl_cache.json`; failed requests are not cached and make the job fail so it can be retried.
-- Step B2 needs internet access and has two sources (config `rna_gene_source`, set per run by the app or `--config rna_gene_source=ensembl`); both report a gene when the SNP falls inside one of its transcripts (any biotype, up/downstream genes excluded) and write the same columns (`--source` of `scripts/annotate_rna_genes.py`; backends in `scripts/rna_genes_ucsc.py` / `scripts/rna_genes_ensembl.py`, shared network code in `scripts/rna_genes_common.py`):
-  - `ucsc` (default): UCSC Genome Browser REST API (`rna.ucsc_server`, hg19 to match Track A). Each rsID is placed with UCSC's newest dbSNP track (dbSnp155); genes come from the GENCODE V19 tracks `wgEncodeGencodeCompV19` + `wgEncodeGencodePseudoGeneV19`, gene IDs and biotypes from UCSC's `wgEncodeGencodeAttrsV19` table (downloaded once, ~4.5 MB). Requests are paced at about one per second (UCSC's usage limit), so a cold run of ~1,500 SNPs takes about an hour.
-  - `ensembl`: Ensembl VEP REST API (`rna.ensembl_server`, GRCh37 server), batches of 25 rsIDs, 2 concurrent requests.
-  - Each source has its own cache (`rna.ucsc_cache_file` = `results/.cache/ucsc_hg19_genes_cache.json` + `ucsc_hg19_rsid_positions.json`; `rna.ensembl_cache_file` = `results/.cache/ensembl_grch37_genes_cache.json`); records of the other source found in a cache are moved to that source's file, so annotations never mix. Switching source re-runs only `annotate_rna_genes` and `pleiotropy_rna`, and re-runs only query uncached SNPs. Both ignore proxy environment variables unless the direct connection fails, check the server first (an outage fails fast), retry with backoff, and never cache failed requests (the job fails so a re-run retries only them).
-  - Tests: `python -m unittest discover -s tests` (set `RUN_LIVE_UCSC=1` / `RUN_LIVE_ENSEMBL=1` to add the live API checks).
-- `config_local.yaml` overrides `config.yaml` whenever it is present; do not copy it to the HPC unless you want its trait subset there.
-- Always run the pipeline and the app from the **activated** `snakemake9_env` (`conda activate snakemake9_env` or `conda run -n snakemake9_env ...`). Calling the environment's `python.exe` directly on Windows leaves its DLL folder off `PATH`, and LDSC regressions (`rg`, `h2`) then crash in NumPy's linear algebra with `Windows fatal exception: code 0xc06d007f`.
+## Configuration
+`config.yaml` documents its keys inline (`rg` is not in the file: the dashboard or `--config` sets it per run). The most used ones:
+
+| Key | Purpose |
+|---|---|
+| `traits` | Traits to analyze (empty = every file in `raw_data_dir`); also `--config traits=A,B` |
+| `fdr_alpha` | BH FDR level (default 0.05) |
+| `dna.tag_fallback` | `best_ld_proxy` (test absent tags via their highest-LD proxy) or `none` |
+| `rna_gene_source` | `ucsc` (default) or `ensembl`; set per run by the dashboard |
+| `ldsc.n_override` / `ldsc.n_col_override` | Manual N / N column per trait for munging |
+| `h2.traits`, `h2.intercept_h2`, `h2.prevalence` | h² traits (set per run), intercept (empty = free), per-trait `{pop_prev, samp_prev}` defaults |
+| `rg.traits`, `rg.target` | r<sub>g</sub> traits and optional target (set per run) |
+| `profiles/slurm/config.yaml` `set-resources` | HPC runtime and memory per rule |
+
+## Notes on external services
+- **GTEx (step A3):** queries the GTEx Portal API. Results are cached in `results/.cache/gtex_eqtl_cache.json`; failed requests are not cached and make the job fail, so a re-run retries them.
+- **RNA gene annotation (step B2), two sources.** Both report a gene when the SNP falls inside one of its transcripts (any biotype; up/downstream genes excluded) and write the same columns.
+  - `ucsc` (default): UCSC Genome Browser REST API, hg19 to match Track A.
+    - Each rsID is placed with UCSC's newest dbSNP track (dbSnp155).
+    - Genes come from GENCODE V19 (`wgEncodeGencodeCompV19` + `wgEncodeGencodePseudoGeneV19`), with gene IDs and biotypes from `wgEncodeGencodeAttrsV19` (downloaded once, ~4.5 MB).
+    - Requests are paced at about one per second (UCSC's usage limit), so a cold run of ~1,500 SNPs takes about an hour.
+  - `ensembl`: Ensembl VEP REST API on the GRCh37 server, in batches of 25 rsIDs with 2 concurrent requests.
+  - **Caches:** each source has its own, never mixed: `results/.cache/ucsc_hg19_genes_cache.json` + `ucsc_hg19_rsid_positions.json`, and `results/.cache/ensembl_grch37_genes_cache.json`.
+    - Switching source re-runs only `annotate_rna_genes` and `pleiotropy_rna`, and queries only uncached SNPs.
+  - **Reliability:** both sources check the server first (an outage fails fast), retry with backoff, ignore proxy environment variables unless the direct connection fails, and never cache failed requests.
+
+## Contributing
+`AGENTS.md` is the technical reference for AI coding assistants (module map, invariants, guardrails); `CLAUDE.md` points Claude Code to it. A branch that adds or removes a script, rule, config key or dashboard feature updates `AGENTS.md`, and this README where users are affected, in the same branch.

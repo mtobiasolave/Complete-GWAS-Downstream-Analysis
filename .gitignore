@@ -10,6 +10,9 @@
 # Bash commands for running the pipeline
 bash_command.txt
 
+# Personal, machine-specific Claude Code notes
+CLAUDE.local.md
+
 # Large input data with a few exclusions
 # Ignore all subdirectories and files inside data/
 data/*
