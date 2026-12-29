@@ -56,6 +56,8 @@ from ldsc_h2_summary import (  # noqa: E402
 )
 import job_status  # noqa: E402
 import snp_effects  # noqa: E402
+from rg_matrix import lower_triangle  # noqa: E402
+from gwas_preview import PREVIEW_ROWS, preview_gwas  # noqa: E402
 
 RUNS_DIR = ROOT / "logs" / "runs"
 # SNP effect inspector (DNA & RNA tabs): per-trait raw GWAS extracts, harmonized in snp_effects.py
@@ -112,6 +114,31 @@ RNA_GENE_SOURCES = {
     "Ensembl REST API (GRCh37)": "ensembl",
 }
 RNA_GENES_TABLE = ROOT / "results" / "rna" / "rna_sig_genes.tsv"
+# Main tabs in roadmap order. The active label lives in st.session_state[MAIN_TAB_KEY], so the
+# roadmap cards and "Next step" buttons can switch tabs; every tab still renders on each run.
+MAIN_TAB_KEY = "main_tab"
+TAB_PIPELINE = "1 · 🚀 Pipeline"
+TAB_DNA = "2 · 🧬 DNA Methylation"
+TAB_RNA = "2 · 🔬 RNA Methylation"
+TAB_MULTI = "2 · 🔗 Multi-Omics Overlap"
+TAB_MUNGE = "3 · 🧹 Munge Sumstats"
+TAB_H2 = "4 · 🌱 Heritability (h²)"
+TAB_RG = "4 · 📊 Genetic Correlations (rg)"
+MAIN_TABS = [TAB_PIPELINE, TAB_DNA, TAB_RNA, TAB_MULTI, TAB_MUNGE, TAB_H2, TAB_RG]
+TAB_HTML_NAMES = {TAB_RG: "Genetic Correlations (r<sub>g</sub>)"}   # step headers (HTML allowed there)
+NAV_ACCENT = "#4c5fd5"   # indigo: active roadmap card, tab pill and next-step buttons only
+DANGER = "#d33b3b"       # red is reserved for failures and the Cancel run button
+ROADMAP = [  # (step, title, first tab of the stage, tabs of the stage)
+    (1, "Select Sumstats", TAB_PIPELINE, [TAB_PIPELINE]),
+    (2, "DNA / RNA Methylation", TAB_DNA, [TAB_DNA, TAB_RNA, TAB_MULTI]),
+    (3, "Munge Sumstats", TAB_MUNGE, [TAB_MUNGE]),
+    (4, "Heritability & Genetic Correlations", TAB_H2, [TAB_H2, TAB_RG]),
+]
+STAGE_BADGES = {  # status -> (label, icon, st.badge color)
+    "ready": ("Ready", ":material/check_circle:", "green"),
+    "partial": ("Partial", ":material/timelapse:", "orange"),
+    "not_started": ("Not started", ":material/radio_button_unchecked:", "gray"),
+}
 PROGRESS_RE = re.compile(r"(\d+) of (\d+) steps \((\d+(?:\.\d+)?)%\) done")
 IS_WINDOWS = os.name == "nt"
 
@@ -136,7 +163,9 @@ COLUMN_CONFIG = {
     "MIN_FDR_BH_RNA": st.column_config.NumberColumn("Min BH FDR (RNA)", format="%.2e"),
 }
 
-st.set_page_config(page_title="Methylation x GWAS Explorer", page_icon="🧬", layout="wide")
+st.set_page_config(
+    page_title="Methylation x GWAS Explorer", page_icon="🧬", layout="wide", initial_sidebar_state="collapsed"
+)
 
 
 # =====================================================================
@@ -319,7 +348,7 @@ def run_monitor() -> None:
     """Live status, progress and log tail of the most recent run."""
     run = latest_run()
     if run is None:
-        st.info("No pipeline runs yet. Configure a run in the sidebar.")
+        st.info("No pipeline runs yet. Configure a run in **Step 1 · Pipeline**.")
         return
 
     status = run_status(run)
@@ -333,16 +362,23 @@ def run_monitor() -> None:
     if status == "succeeded":
         pct = 100.0
 
-    with st.expander(
-        f"{icon} Last run `{run['id']}` — {status} · target `{run['target']}` · {engine_label}",
-        expanded=active or status == "failed",
-    ):
-        st.progress(pct / 100, text=f"{done} of {total} steps ({pct:.0f}%)" if total else "Waiting for Snakemake to start…")
-        st.caption(f"Traits: {', '.join(run['traits'])} · Started {run['started']} · Log: `{run['log']}`")
-        st.code("\n".join(log_text.splitlines()[-40:]) or "(log is empty)", language="log", height=300)
-        if active and st.button("⛔ Cancel run", key=f"cancel_{run['id']}"):
-            cancel_run(run)
-            st.rerun(scope="app")
+    # Slim status strip: summary, progress and Cancel always visible; details and log tail in a
+    # collapsed "View log" expander (constant label + key, so its open state survives the 3 s refresh)
+    with st.container(border=True, key="run_strip"):
+        with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
+            st.markdown(
+                f"{icon} **Last run** `{run['id']}` · {status} · target `{run['target']}` · {engine_label}",
+                width="content",
+            )
+            st.progress(pct / 100, width=220)
+            st.caption(f"{done} of {total} steps ({pct:.0f}%)" if total else "Waiting for Snakemake to start…",
+                       width="content")
+            if active and st.button("⛔ Cancel run", key=f"cancel_{run['id']}"):
+                cancel_run(run)
+                st.rerun(scope="app")
+        with st.expander("View log", icon=":material/terminal:", expanded=False, key="run_log_view"):
+            st.caption(f"Traits: {', '.join(run['traits'])} · Started {run['started']} · Log: `{run['log']}`")
+            st.code("\n".join(log_text.splitlines()[-40:]) or "(log is empty)", language="log", height=300)
 
     # Reload the whole page once a run this session watched has finished, so result tables refresh
     if active:
@@ -664,7 +700,7 @@ def snp_effect_inspector(view: pd.DataFrame, key: str, other_snps: set, other_tr
 def missing_results(track: str, target: str) -> None:
     st.info(
         f"No {track} methylation results yet. Run the pipeline with "
-        f"**Both (DNA + RNA)** or **{target}** from the sidebar."
+        f"**Both (DNA + RNA)** or **{target}** from **Step 1 · Pipeline**."
     )
 
 
@@ -776,35 +812,33 @@ def rg_view(results: pd.DataFrame, pairs: list) -> pd.DataFrame:
 
 
 def rg_heatmap(view: pd.DataFrame, traits: list, alpha: float) -> go.Figure:
-    """Symmetric rg matrix on a diverging -1..+1 scale; '*' marks BH FDR < alpha."""
-    traits = sorted(traits)
-    pos = {t: i for i, t in enumerate(traits)}
-    n = len(traits)
-    z = np.full((n, n), np.nan)
-    text = np.full((n, n), "", dtype=object)
-    hover = np.full((n, n), "Not computed yet", dtype=object)
-    for i, trait in enumerate(traits):
-        hover[i, i] = trait
-    for row in view.to_dict("records"):
-        t1, t2 = row["Trait 1"], row["Trait 2"]
-        if pd.isna(row["rg"]):
-            cell, tip = "NA", f"{t1} × {t2}<br>rg not estimated: {row['Note']}"
-        else:
-            cell = f"{row['rg']:.2f}" + ("*" if row["FDR"] < alpha else "")
-            tip = (
-                f"{t1} × {t2}<br>rg = {row['rg']:.3f} (SE {row['SE']:.3f})"
-                f"<br>Z = {row['Z']:.2f} · P = {row['P-value']:.2e} · FDR = {row['FDR']:.2e}"
-            )
-        for a, b in ((pos[t1], pos[t2]), (pos[t2], pos[t1])):
-            z[a, b], text[a, b], hover[a, b] = row["rg"], cell, tip
+    """Lower-triangular rg matrix (each pair once) on a diverging -1..+1 scale; '*' marks BH FDR < alpha.
 
+    Layout and masking live in scripts/rg_matrix.py: rows = traits[1:], columns = traits[:-1] (the empty
+    diagonal is trimmed); upper-triangle cells have z = NaN, no text and no hover text.
+    Hover: the rg trace skips gaps (hoverongaps=False), so the masked half shows no tooltip at all;
+    lower-triangle pairs without an rg (NA / not computed) get a transparent overlay that keeps their
+    label and tooltip.
+    """
+    n = len(traits)
+    mat = lower_triangle(view, traits, alpha)
+    gaps = mat.gaps
     fig = go.Figure(go.Heatmap(
-        z=z, x=traits, y=traits, zmin=-1, zmax=1, colorscale=RG_COLORSCALE,
-        text=text, texttemplate="%{text}", customdata=hover,
-        hovertemplate="%{customdata}<extra></extra>", xgap=2, ygap=2,
+        z=mat.z, x=mat.cols, y=mat.rows, zmin=-1, zmax=1, colorscale=RG_COLORSCALE,
+        text=np.where(gaps, "", mat.text), texttemplate="%{text}", customdata=mat.hover,
+        hovertemplate="%{customdata}<extra></extra>", hoverongaps=False, xgap=2, ygap=2,
         colorbar=dict(title="rg", tickvals=[-1, -0.5, 0, 0.5, 1]),
     ))
-    fig.update_yaxes(autorange="reversed")
+    if gaps.any():
+        fig.add_trace(go.Heatmap(
+            z=np.where(gaps, 0.0, np.nan), x=mat.cols, y=mat.rows,
+            colorscale=[[0, "rgba(0,0,0,0)"], [1, "rgba(0,0,0,0)"]], showscale=False,
+            text=np.where(gaps, mat.text, ""), texttemplate="%{text}", textfont=dict(color=RG_NS_COLOR),
+            customdata=mat.hover, hovertemplate="%{customdata}<extra></extra>", hoverongaps=False,
+            xgap=2, ygap=2,
+        ))
+    fig.update_yaxes(autorange="reversed", showgrid=False, zeroline=False)
+    fig.update_xaxes(showgrid=False, zeroline=False)
     fig.update_layout(height=min(220 + 48 * n, 900), margin=dict(t=20, l=10, r=10, b=10))
     return fig
 
@@ -1129,83 +1163,289 @@ def h2_ldsc_checks(rec: pd.Series, scale: str) -> pd.DataFrame:
 
 
 # =====================================================================
-# 7. Sidebar: Execution & Configuration Panel
+# 7. Roadmap Navigation, Styling & Raw GWAS Preview
+# =====================================================================
+
+def inject_styles() -> None:
+    """Pill tabs, roadmap cards, run strip and navigation buttons. Selectors are the stable hooks of
+    Streamlit 1.66: the `st-key-<key>` class of keyed elements, `data-testid="stTab"` and react-aria's
+    `data-selected` / `data-hovered`. Every rule is scoped to those keys, so nothing inside the tabs
+    (radios, inputs, plots) is restyled and the theme's primaryColor is left as it is. Neutral tints
+    mix `currentColor` (the theme's text color) and text keeps the theme color, so light and dark
+    themes both stay legible."""
+    accent = NAV_ACCENT
+    tabs = f".st-key-{MAIN_TAB_KEY}"
+    card = '[class*="st-key-roadmap_step_"]'
+    st.html(
+        f"""<style>
+        /* No Deploy button, on any machine (.streamlit/config.toml is git-ignored, so it can't do this
+           on the HPC); the ⋮ menu with Settings > theme stays */
+        [data-testid="stAppDeployButton"] {{ display: none; }}
+        {tabs} [role="tablist"] {{ gap: 0.5rem; padding: 0.3rem 0.15rem 0.6rem; flex-wrap: wrap; }}
+        {tabs} [role="tablist"]::after {{ display: none; }}
+        {tabs} [data-testid="stTab"] {{
+            height: auto; min-height: 3rem; padding: 0.5rem 1rem; color: inherit;
+            border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+            border-radius: 0.8rem;
+            background: color-mix(in srgb, currentColor 4%, transparent);
+            transition: background-color 150ms, border-color 150ms, box-shadow 150ms;
+        }}
+        {tabs} [data-testid="stTab"] p {{ font-size: 1.05rem; font-weight: 600; line-height: 1.3; margin: 0; }}
+        {tabs} [data-testid="stTab"][data-hovered] {{
+            color: inherit; border-color: {accent}; background: color-mix(in srgb, {accent} 8%, transparent);
+        }}
+        {tabs} [data-testid="stTab"][data-selected] {{
+            color: inherit; border-color: {accent}; box-shadow: inset 0 0 0 1px {accent};
+            background: color-mix(in srgb, {accent} 16%, transparent);
+        }}
+        {tabs} [data-testid="stTab"][data-selected] p {{ font-weight: 700; }}
+        {tabs} [data-testid="stTab"] .react-aria-SelectionIndicator {{ display: none; }}
+
+        /* Equal-height cards: the row stretches its columns; each column's block fills it, the card's
+           wrapper grows into that height and the card fills its wrapper (children never shrink) */
+        .st-key-roadmap_row [data-testid="stColumn"] > [data-testid="stVerticalBlock"] {{
+            height: 100%; justify-content: center;
+        }}
+        .st-key-roadmap_row [data-testid="stColumn"] > [data-testid="stVerticalBlock"] > [data-testid="stLayoutWrapper"] {{
+            flex: 1 1 auto;
+        }}
+        {card} {{
+            position: relative; flex: 1 1 auto; justify-content: center; border-radius: 0.9rem; gap: 0.3rem;
+            padding: 0.65rem 0.9rem; transition: border-color 150ms, background-color 150ms;
+        }}
+        {card} > * {{ flex-shrink: 0; }}
+        {card}:hover {{ border-color: {accent} !important; background: color-mix(in srgb, {accent} 5%, transparent); }}
+        {card}:has(button:focus-visible) {{ box-shadow: 0 0 0 2px {accent}; }}
+        {card}[class*="_current"] {{
+            border-color: {accent} !important; box-shadow: inset 0 0 0 1px {accent};
+            background: color-mix(in srgb, {accent} 10%, transparent);
+        }}
+        /* Whole-card click target: the card's native st.button, stretched over the card and transparent */
+        [class*="st-key-roadmap_go_"] {{ position: absolute; inset: 0; z-index: 2; margin: 0; }}
+        [class*="st-key-roadmap_go_"] > div, [class*="st-key-roadmap_go_"] button {{
+            width: 100%; height: 100%; min-height: 0; opacity: 0; cursor: pointer;
+        }}
+        .roadmap-arrow {{ text-align: center; font-size: 1.5rem; opacity: 0.45; }}
+
+        .st-key-run_strip {{ padding: 0.45rem 0.9rem; gap: 0.2rem; border-radius: 0.8rem; }}
+        [class*="st-key-cancel_run_"] button {{ background: {DANGER}; border-color: {DANGER}; color: #ffffff; }}
+        [class*="st-key-cancel_run_"] button:hover {{ filter: brightness(0.92); color: #ffffff; border-color: {DANGER}; }}
+        [class*="st-key-next_step_"][class*="_stage"] button {{ background: {accent}; border-color: {accent}; color: #ffffff; }}
+        [class*="st-key-next_step_"][class*="_stage"] button:hover {{ filter: brightness(0.92); color: #ffffff; }}
+        </style>"""
+    )
+
+
+def go_to_tab(label: str) -> None:
+    """on_click callback: select a main tab (runs before the rerun, so st.tabs picks it up)."""
+    st.session_state[MAIN_TAB_KEY] = label
+
+
+def tab_step(tab: str) -> int:
+    return next(step for step, _, _, tabs in ROADMAP if tab in tabs)
+
+
+def tab_name(tab: str) -> str:
+    """'2 · 🔬 RNA Methylation' -> 'RNA Methylation'."""
+    return tab.split(" ", 3)[-1]
+
+
+def step_header(tab: str, purpose: str) -> None:
+    name = TAB_HTML_NAMES.get(tab, tab_name(tab))
+    st.markdown(f"##### Step {tab_step(tab)} of {len(ROADMAP)} · {name}", unsafe_allow_html=True)
+    st.caption(purpose)
+
+
+def next_step_footer(tab: str, text: str) -> None:
+    """Bottom prompt: continue to the next tab of the same stage and/or jump to the next stage."""
+    step = tab_step(tab)
+    stage_tabs = ROADMAP[step - 1][3]
+    pos = stage_tabs.index(tab)
+    within = stage_tabs[pos + 1] if pos + 1 < len(stage_tabs) else None
+    next_stage = ROADMAP[step] if step < len(ROADMAP) else None
+    key = f"next_step_{MAIN_TABS.index(tab)}"
+
+    st.divider()
+    col_text, col_within, col_stage = st.columns([3, 2, 2], vertical_alignment="center")
+    col_text.markdown(f"**Next step:** {text}")
+    if within:
+        col_within.button(
+            f"Continue: {tab_name(within)} →", key=f"{key}_within", width="stretch",
+            on_click=go_to_tab, args=(within,),
+        )
+    if next_stage:
+        col_stage.button(
+            f"Step {next_stage[0]} · {next_stage[1]} →", key=f"{key}_stage", type="primary", width="stretch",
+            on_click=go_to_tab, args=(next_stage[2],),
+        )
+    elif not within:
+        col_stage.button(
+            "↺ Back to Step 1 · Pipeline", key=f"{key}_restart", width="stretch",
+            on_click=go_to_tab, args=(TAB_PIPELINE,),
+        )
+
+
+def stage_status(done: int, total: int) -> str:
+    if total == 0 or done == 0:
+        return "not_started"
+    return "ready" if done >= total else "partial"
+
+
+def roadmap_statuses(traits: list) -> dict:
+    """{step: (status, detail)} for the selected traits.
+
+    Cheap by design: per-trait output existence (results/dna, results/rna, results/munged) and the
+    cached LDSC result tables (h2/rg logs are small; keyed on their mtimes). Raw GWAS files are only
+    checked for existence, never opened.
+    """
+    def has(path: Path) -> bool:
+        try:
+            return path.stat().st_size > 0
+        except OSError:
+            return False
+
+    n = len(traits)
+    found = sum(has(ROOT / gwas_files[t]) for t in traits)
+    statuses = {1: (
+        stage_status(found, n),
+        "No traits selected" if not n
+        else f"{n} trait{'s' if n != 1 else ''} selected" + (f" · {n - found} file(s) missing" if found < n else ""),
+    )}
+
+    dna = sum(has(ROOT / "results" / "dna" / f"{t}_concordance.tsv") for t in traits)
+    rna = sum(has(ROOT / "results" / "rna" / f"{t}_overlap_bh.tsv") for t in traits)
+    # Multi-Omics Overlap has no output file: it is the in-memory join of the two pleiotropy tables,
+    # cached on their mtimes and computed by the Multi-Omics tab on every run anyway (cache hit here)
+    multi = (
+        f"{len(load_multiomics(DNA_TABLE.stat().st_mtime, RNA_TABLE.stat().st_mtime)):,} shared SNPs"
+        if DNA_TABLE.exists() and RNA_TABLE.exists() else "not available"
+    )
+    statuses[2] = (stage_status(dna + rna, 2 * n), f"DNA {dna}/{n} · RNA {rna}/{n} · Multi-omics: {multi}")
+
+    munged = sum(has(MUNGED_DIR / f"{t}.sumstats.gz") for t in traits)
+    statuses[3] = (stage_status(munged, n), f"{munged}/{n} traits munged")
+
+    h2_sig, rg_sig = h2_signature(), rg_signature()
+    h2_done = 0
+    if h2_sig and n:
+        h2_results = load_h2_results(h2_sig)
+        h2_ok = h2_results[~h2_results["Note"].astype(str).str.startswith(("LDSC error", "incomplete"))]
+        h2_done = int(h2_ok["Trait"].isin(traits).sum())
+    pairs = rg_pairs(traits, None) if n >= 2 else []
+    rg_done = len(rg_view(load_rg_results(rg_sig), pairs)) if pairs and rg_sig else 0
+    statuses[4] = (
+        stage_status(h2_done + rg_done, n + len(pairs)),
+        f"h² {h2_done}/{n} traits · r<sub>g</sub> {rg_done}/{len(pairs)} pairs",
+    )
+    return statuses
+
+
+def render_roadmap(statuses: dict) -> None:
+    """Horizontal 1 → 2 → 3 → 4 stepper. Each compact card (title + status on one row, metric line
+    below) is a click target: its native st.button is stretched over it by CSS (inject_styles), so it
+    stays keyboard-focusable and needs no JavaScript. Navigation is never blocked."""
+    active = st.session_state.get(MAIN_TAB_KEY, TAB_PIPELINE)
+    with st.container(key="roadmap_row"):
+        cols = st.columns([1, 0.06, 1, 0.06, 1, 0.06, 1], gap="small")
+    for i, (step, title, first_tab, stage_tabs) in enumerate(ROADMAP):
+        if i:
+            cols[2 * i - 1].markdown("<div class='roadmap-arrow'>→</div>", unsafe_allow_html=True)
+        status, detail = statuses[step]
+        label, icon, color = STAGE_BADGES[status]
+        current = active in stage_tabs
+        with cols[2 * i].container(border=True, key=f"roadmap_step_{step}" + ("_current" if current else "")):
+            with st.container(horizontal=True, vertical_alignment="center", horizontal_alignment="distribute",
+                              gap="small"):
+                st.markdown(f"**Step {step}** · {title}", width="content")
+                st.badge(label, icon=icon, color=color)
+            st.caption(detail, unsafe_allow_html=True)
+            st.button(f"Open Step {step} · {title}", key=f"roadmap_go_{step}", on_click=go_to_tab, args=(first_tab,))
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def cached_gwas_preview(path: str, mtime: float, size: int):
+    """Header + first rows of a raw GWAS file; (path, mtime, size) key the cache."""
+    return preview_gwas(path, PREVIEW_ROWS)
+
+
+def format_size(n_bytes: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n_bytes < 1024 or unit == "GB":
+            return f"{n_bytes:,.0f} {unit}" if unit == "B" else f"{n_bytes:,.1f} {unit}"
+        n_bytes /= 1024
+
+
+def gwas_preview_panel(traits: list) -> None:
+    """Dropdown of the selected traits, a metadata bar and the first data rows of the chosen GWAS file."""
+    if not traits:
+        st.info("Select at least one trait above to preview its raw GWAS file.")
+        return
+    key = "pipeline_preview_trait"
+    if st.session_state.get(key) not in (None, *traits):
+        st.session_state.pop(key)               # deselected above since it was chosen
+    trait = st.selectbox("GWAS file to preview", traits, key=key, width=480)
+    path = ROOT / gwas_files[trait]
+    try:                                        # shown relative to the repository, never as an absolute path
+        shown = path.relative_to(ROOT).as_posix()   # no resolve(): data/raw_data may be a junction
+    except ValueError:
+        shown = path.name
+    try:
+        stat = path.stat()
+    except OSError:
+        st.warning(f"GWAS file not found for **{trait}**: `{shown}`.")
+        return
+    preview = cached_gwas_preview(str(path), stat.st_mtime, stat.st_size)
+    if not preview.ok:
+        st.warning(f"Could not preview `{path.name}`: {preview.error}")
+        return
+
+    with st.container(horizontal=True, gap="small"):
+        st.badge(preview.file_name, icon=":material/description:", color="blue")
+        st.badge(preview.compression, icon=":material/folder_zip:", color="violet")
+        st.badge(format_size(preview.size_bytes), icon=":material/hard_drive:", color="gray")
+        st.badge(f"{len(preview.columns)} columns · {preview.delimiter}-delimited", icon=":material/view_column:",
+                 color="gray")
+    if preview.rows:
+        st.dataframe(preview.frame(), hide_index=True, width="stretch")
+    else:
+        st.info("The file has a header but no data rows.")
+    notes = [f"First {len(preview.rows)} data row{'s' if len(preview.rows) != 1 else ''}"
+             + (" (the whole file)" if preview.reached_eof else f" (only these {preview.lines_read} lines were read)")]
+    if preview.metadata_lines:
+        notes.append(f"{preview.metadata_lines} leading `##` metadata line(s) skipped")
+    if preview.ragged_rows:
+        notes.append(f"{preview.ragged_rows} row(s) with a different field count than the header (padded/cut)")
+    st.caption(" · ".join(notes) + f" · `{shown}`")
+
+
+# =====================================================================
+# 8. Main Area: Roadmap, Run Monitor & Tabs
 # =====================================================================
 
 config = load_config()
 gwas_files = available_traits(config)
 current_run = latest_run()
 run_active = current_run is not None and run_status(current_run) in ("running", "pending")
+trait_names = sorted(gwas_files)
+has_sbatch = shutil.which("sbatch") is not None
 
-with st.sidebar:
-    st.header("⚙️ Run Pipeline")
-    trait_names = sorted(gwas_files)
-    configured = config.get("traits") or []
-    default_traits = [t for t in configured if t in gwas_files] or trait_names
-    selected_traits = st.multiselect(
-        "GWAS traits",
-        trait_names,
-        default=default_traits,
-        help=f"Summary statistics found in `{config.get('raw_data_dir', 'data/raw_data')}/`.",
-    )
-    mode_label = st.radio("Target mode", list(TARGET_MODES))
-    run_extra_config = []
-    if TARGET_MODES[mode_label] in ("all", "rna"):
-        source_values = list(RNA_GENE_SOURCES.values())
-        configured_source = str(config.get("rna_gene_source") or "ucsc").strip().lower()
-        rna_source_label = st.selectbox(
-            "RNA gene annotation source",
-            list(RNA_GENE_SOURCES),
-            index=source_values.index(configured_source) if configured_source in source_values else 0,
-            key="rna_gene_source",
-            help="Database used to find the genes each BH-significant RNA m6A SNP falls inside (hg19/GRCh37). "
-            "Each source keeps its own cache; switching re-runs only the gene annotation and the RNA summary.",
-        )
-        run_extra_config.append(f"rna_gene_source={RNA_GENE_SOURCES[rna_source_label]}")
+# RNA gene annotation source: its selector lives in the RNA tab, but a run launched from the
+# Pipeline tab needs a value even if that tab was never opened, so set the default once here
+if "rna_gene_source" not in st.session_state:
+    source_values = list(RNA_GENE_SOURCES.values())
+    configured_source = str(config.get("rna_gene_source") or "ucsc").strip().lower()
+    st.session_state["rna_gene_source"] = list(RNA_GENE_SOURCES)[
+        source_values.index(configured_source) if configured_source in source_values else 0
+    ]
 
-    has_sbatch = shutil.which("sbatch") is not None
-    engine_label = st.radio(
-        "Execution engine",
-        list(ENGINES),
-        index=1 if has_sbatch else 0,
-        help="Auto-detected: HPC is preselected when `sbatch` is available on this machine.",
-    )
-    engine = ENGINES[engine_label]
-    cores = 1
-    if engine == "local":
-        cpu_count = os.cpu_count() or 1
-        cores = st.number_input("Local cores", 1, cpu_count, min(2, cpu_count))
-    elif not has_sbatch:
-        st.warning("`sbatch` was not found on this machine; HPC runs are unavailable here.")
-    else:
-        st.caption("Submits a controller job to `irbio01`, which submits each step via `profiles/slurm`.")
-
-    launch_blocked = run_active or not selected_traits or (engine == "slurm" and not has_sbatch)
-    if st.button("🚀 Run pipeline", type="primary", disabled=launch_blocked, width="stretch"):
-        try:
-            start_run(TARGET_MODES[mode_label], selected_traits, engine, int(cores), extra_config=run_extra_config)
-            st.rerun()
-        except (OSError, subprocess.CalledProcessError) as exc:
-            detail = getattr(exc, "stderr", "") or str(exc)
-            st.error(f"Could not start the pipeline: {detail}")
-    if run_active:
-        st.caption("A run is in progress; results below show the last completed outputs.")
-
-    st.divider()
-    st.caption("Multiple testing: Benjamini-Hochberg FDR ≤ 5%, applied per trait across the reference SNPs found in its GWAS.")
-
-
-# =====================================================================
-# 8. Main Area: Run Monitor & Interactive Results
-# =====================================================================
-
+inject_styles()
 st.title("🧬 Methylation × GWAS Pleiotropy Explorer")
 st.caption(
     "DNA ASM tag SNPs & LD proxies → CpG gene (TSS ≤ 5 kb) vs. GTEx v10 brain eQTL concordance · "
     "RNA m6A SNPs → overlapping genes (hg19/GRCh37: UCSC GENCODE V19 or Ensembl) · BH FDR 5% per trait"
 )
-
-st.fragment(run_monitor, run_every=3 if run_active else None)()
+# Filled at the end of the script, once the Pipeline tab has defined the trait selection
+roadmap_slot = st.container()
 
 # Shared by the SNP effect inspectors of the DNA and RNA tabs: every SNP of both tables is
 # extracted in one pass per trait GWAS, so switching SNPs (or tabs) needs no further reads
@@ -1216,18 +1456,83 @@ rna_snps = set(rna_table["SNP"]) if rna_table is not None else set()
 effect_universe = tuple(sorted(dna_snps | rna_snps))
 effect_traits = sorted({t for df in effect_tables for traits in df["TRAIT_LIST"] for t in traits})
 
-tab_dna, tab_rna, tab_multi, tab_munge, tab_rg, tab_h2 = st.tabs(
-    [
-        "🧬 DNA Methylation",
-        "🔬 RNA Methylation",
-        "🔗 Multi-Omics Overlap",
-        "🧹 Munge Sumstats",
-        "📊 Genetic Correlation",
-        "🌱 Heritability (h²)",
-    ]
-)
+# Stateful tabs (on_change="rerun") so the roadmap and "Next step" buttons can select a tab through
+# st.session_state[MAIN_TAB_KEY]. Content is NOT gated on `.open`: every tab renders on each run, so
+# cross-tab values (engine, cores, RNA source), keyed widget state and job-status fragments persist.
+main_tabs = st.tabs(MAIN_TABS, key=MAIN_TAB_KEY, on_change="rerun")
+tab_pipeline, tab_dna, tab_rna, tab_multi, tab_munge, tab_h2, tab_rg = main_tabs
+
+# Run status strip: st.tabs draws its pill bar and panels as one element, so the strip goes at the
+# top of the active tab's panel (`.open`), i.e. below the pills and above the content. One instance
+# per run, so the fragment, its 3 s auto-refresh and the Cancel button key stay unique.
+with next((tab for tab in main_tabs if tab.open), tab_pipeline):
+    st.fragment(run_monitor, run_every=3 if run_active else None)()
+
+with tab_pipeline:
+    step_header(TAB_PIPELINE, "Select GWAS traits, preview their raw files, choose what to run and where, then launch.")
+    col_traits, col_exec = st.columns([3, 2], gap="large")
+    with col_traits.container(border=True):
+        st.markdown("#### 🧬 Trait selection")
+        configured = config.get("traits") or []
+        default_traits = [t for t in configured if t in gwas_files] or trait_names
+        selected_traits = st.multiselect(
+            "GWAS traits",
+            trait_names,
+            default=default_traits,
+            help=f"Summary statistics found in `{config.get('raw_data_dir', 'data/raw_data')}/`.",
+        )
+        st.caption(f"{len(selected_traits)} of {len(trait_names)} available traits selected.")
+
+    with col_exec.container(border=True):
+        st.markdown("#### ⚙️ Execution controls")
+        mode_label = st.radio("Target mode", list(TARGET_MODES))
+        run_extra_config = []
+        if TARGET_MODES[mode_label] in ("all", "rna"):
+            rna_source_label = st.session_state["rna_gene_source"]
+            run_extra_config.append(f"rna_gene_source={RNA_GENE_SOURCES[rna_source_label]}")
+            col_src, col_link = st.columns([4, 1], vertical_alignment="center")
+            col_src.caption(f"RNA gene annotation source: **{rna_source_label}** (configure in Step 2 · RNA Methylation)")
+            col_link.button("Change →", key="pipeline_rna_source_link", type="tertiary",
+                            on_click=go_to_tab, args=(TAB_RNA,))
+
+        engine_label = st.radio(
+            "Execution engine",
+            list(ENGINES),
+            index=1 if has_sbatch else 0,
+            help="Auto-detected: HPC is preselected when `sbatch` is available on this machine.",
+        )
+        engine = ENGINES[engine_label]
+        cores = 1
+        if engine == "local":
+            cpu_count = os.cpu_count() or 1
+            cores = st.number_input("Local cores", 1, cpu_count, min(2, cpu_count))
+        elif not has_sbatch:
+            st.warning("`sbatch` was not found on this machine; HPC runs are unavailable here.")
+        else:
+            st.caption("Submits a controller job to `irbio01`, which submits each step via `profiles/slurm`.")
+
+        launch_blocked = run_active or not selected_traits or (engine == "slurm" and not has_sbatch)
+        if st.button("🚀 Run pipeline", type="primary", disabled=launch_blocked, width="stretch"):
+            try:
+                start_run(TARGET_MODES[mode_label], selected_traits, engine, int(cores), extra_config=run_extra_config)
+                st.rerun()
+            except (OSError, subprocess.CalledProcessError) as exc:
+                detail = getattr(exc, "stderr", "") or str(exc)
+                st.error(f"Could not start the pipeline: {detail}")
+        if run_active:
+            st.caption("A run is in progress; results below show the last completed outputs.")
+        st.caption(
+            "Multiple testing: Benjamini-Hochberg FDR ≤ 5%, applied per trait across the reference SNPs found in its GWAS."
+        )
+
+    with col_traits.container(border=True):
+        st.markdown("#### 🔎 Selected GWAS preview")
+        gwas_preview_panel(selected_traits)
+
+    next_step_footer(TAB_PIPELINE, "explore the DNA and RNA methylation overlap of the selected traits.")
 
 with tab_dna:
+    step_header(TAB_DNA, 'DNA ASM tag SNPs and LD proxies → CpG genes (TSS ≤ 5 kb) vs. GTEx brain eQTL genes, plus the SNP Effect & Direction Inspector.')
     dna_df = table_or_none(DNA_TABLE)
     if dna_df is None:
         missing_results("DNA", "DNA Methylation Only")
@@ -1257,7 +1562,19 @@ with tab_dna:
         )
         snp_effect_inspector(dna_view, "dna", rna_snps, "RNA", effect_universe, effect_traits, gwas_files)
 
+    next_step_footer(TAB_DNA, 'check the RNA m6A track, or move on to LDSC munging once the overlap results look right.')
+
 with tab_rna:
+    step_header(TAB_RNA, 'RNA m6A SNPs → the genes they fall inside (annotation source below), plus the SNP Effect & Direction Inspector.')
+    st.selectbox(
+        "RNA gene annotation source",
+        list(RNA_GENE_SOURCES),
+        key="rna_gene_source",
+        width=480,
+        help="Database used to find the genes each BH-significant RNA m6A SNP falls inside (hg19/GRCh37). "
+        "Each source keeps its own cache; switching re-runs only the gene annotation and the RNA summary.",
+    )
+    st.caption("Applied to the next **RNA Methylation Only** or **Both (DNA + RNA)** run launched from Step 1 · Pipeline.")
     rna_df = table_or_none(RNA_TABLE)
     if rna_df is None:
         missing_results("RNA", "RNA Methylation Only")
@@ -1285,7 +1602,10 @@ with tab_rna:
         )
         snp_effect_inspector(rna_view, "rna", dna_snps, "DNA", effect_universe, effect_traits, gwas_files)
 
+    next_step_footer(TAB_RNA, 'compare the SNPs shared by both tracks, or move on to LDSC munging.')
+
 with tab_multi:
+    step_header(TAB_MULTI, 'SNPs BH-significant in both the DNA and the RNA methylation track.')
     if not (DNA_TABLE.exists() and RNA_TABLE.exists()):
         st.info("Both DNA and RNA results are needed. Run the pipeline with **Both (DNA + RNA)**.")
     else:
@@ -1315,13 +1635,16 @@ with tab_multi:
                 "multi",
             )
 
+    next_step_footer(TAB_MULTI, "munge the selected traits' summary statistics for LDSC.")
+
 with tab_munge:
+    step_header(TAB_MUNGE, 'Harmonize raw GWAS for LDSC: sample size per trait (manual N override) and per-trait job status.')
     ldsc_cfg = config.get("ldsc") or {}
     munge_script = ROOT / ldsc_cfg.get("munge_script", "../ldsc/munge_sumstats.py")
     munged_traits = {t for t in trait_names if (MUNGED_DIR / f"{t}.sumstats.gz").exists()}
     st.caption(
         "Harmonize raw GWAS summary statistics with LDSC `munge_sumstats.py` into "
-        "`results/munged/{trait}.sumstats.gz`. Runs with the execution engine selected in the sidebar."
+        "`results/munged/{trait}.sumstats.gz`. Runs with the execution engine selected in **Step 1 · Pipeline**."
     )
     if not munge_script.is_file():
         st.error(f"LDSC munge script not found: `{ldsc_cfg.get('munge_script')}` (config `ldsc.munge_script`).")
@@ -1471,7 +1794,10 @@ with tab_munge:
                 else:
                     st.warning(f"No LDSC log found for {preview_trait}.")
 
+    next_step_footer(TAB_MUNGE, 'estimate SNP heritability and genetic correlations from the munged files.')
+
 with tab_rg:
+    step_header(TAB_RG, 'Pairwise genetic correlations between munged traits with LDSC `--rg`, with per-pair job status.')
     ldsc_cfg = config.get("ldsc") or {}
     rg_script_rel = ldsc_cfg.get("ldsc_script", "../ldsc/ldsc.py")
     ld_ref_dirs = {ldsc_cfg.get("ld_ref_chr", "data/reference/LDscores/"), ldsc_cfg.get("w_ld_chr", "data/reference/LDscores/")}
@@ -1481,7 +1807,7 @@ with tab_rg:
     st.caption(
         "Pairwise genetic correlation with LDSC `ldsc.py --rg` on munged summary statistics. Each pair runs "
         "once (traits in alphabetical order) as `results/ldsc_rg/{trait1}__{trait2}.log` and is reused across "
-        "modes. Runs with the execution engine selected in the sidebar."
+        "modes. Runs with the execution engine selected in **Step 1 · Pipeline**."
     )
     if not rg_script_ok:
         st.error(f"LDSC script not found: `{rg_script_rel}` (config `ldsc.ldsc_script`).")
@@ -1493,7 +1819,7 @@ with tab_rg:
 
     rg_inventory = munged_inventory(munged_signature())
     if rg_inventory.empty:
-        st.info("No munged sumstats in `results/munged/` yet. Munge traits in the **🧹 Munge Sumstats** tab first.")
+        st.info("No munged sumstats in `results/munged/` yet. Munge traits in **Step 3 · Munge Sumstats** first.")
     else:
         rg_inventory["Raw GWAS"] = rg_inventory["Trait"].isin(gwas_files)
         rg_choices = rg_inventory.loc[rg_inventory["Raw GWAS"], "Trait"].tolist()
@@ -1635,7 +1961,10 @@ with tab_rg:
                 key="rg_download",
             )
 
+    next_step_footer(TAB_RG, 'this is the last step of the roadmap. Go back to Step 1 to select other traits or launch new runs.')
+
 with tab_h2:
+    step_header(TAB_H2, 'SNP heritability per munged trait with LDSC `--h2` (observed or liability scale), with per-trait job status.')
     ldsc_cfg = config.get("ldsc") or {}
     h2_defaults = config.get("h2") or {}
     h2_script_rel = ldsc_cfg.get("ldsc_script", "../ldsc/ldsc.py")
@@ -1646,7 +1975,7 @@ with tab_h2:
     st.caption(
         "Univariate SNP heritability with LDSC `ldsc.py --h2` on munged summary statistics, one run per "
         "trait (`results/ldsc_h2/{trait}.log`). Case-control traits can be reported on the liability scale. "
-        "Runs with the execution engine selected in the sidebar."
+        "Runs with the execution engine selected in **Step 1 · Pipeline**."
     )
     if not h2_script_ok:
         st.error(f"LDSC script not found: `{h2_script_rel}` (config `ldsc.ldsc_script`).")
@@ -1657,7 +1986,7 @@ with tab_h2:
     h2_traits = []
     h2_problems = {}
     if h2_inventory.empty:
-        st.info("No munged sumstats in `results/munged/` yet. Munge traits in the **🧹 Munge Sumstats** tab first.")
+        st.info("No munged sumstats in `results/munged/` yet. Munge traits in **Step 3 · Munge Sumstats** first.")
     else:
         h2_choices = h2_inventory.loc[h2_inventory["Trait"].isin(gwas_files), "Trait"].tolist()
         if "h2_traits" in st.session_state:
@@ -1986,3 +2315,9 @@ with tab_h2:
                     raw_log = H2_DIR / f"{lookup}.log"
                     st.caption(f"`{raw_log.relative_to(ROOT).as_posix()}`")
                     st.code(raw_log.read_text(encoding="utf-8", errors="replace"), language="log", height=400)
+
+    next_step_footer(TAB_H2, 'compute pairwise genetic correlations between the munged traits.')
+
+# Roadmap stepper at the top of the page, filled last: it needs the Pipeline tab's trait selection
+with roadmap_slot:
+    render_roadmap(roadmap_statuses(selected_traits))

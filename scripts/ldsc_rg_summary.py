@@ -128,22 +128,28 @@ def summarize(log_paths: Sequence) -> pd.DataFrame:
     return df[RG_RESULT_COLUMNS].reset_index(drop=True)
 
 
+def write_summary(log_paths: Sequence, alpha: float, output: str) -> pd.DataFrame:
+    """Summarize `log_paths` and write the TSV. Called in-process by the Snakefile (rule rg_summary):
+    passing one path per pair on a command line exceeds cmd.exe's 8,191 characters on Windows."""
+    summary = summarize(log_paths)
+    os.makedirs(os.path.dirname(output) or ".", exist_ok=True)
+    summary.to_csv(output, sep="\t", index=False, na_rep="NA")
+    n_valid = int(summary["rg"].notna().sum())
+    n_sig = int((summary["FDR"] <= alpha).sum())
+    print(
+        f"[ldsc_rg_summary] {len(summary):,} pairs ({n_valid:,} with a valid rg) | "
+        f"{n_sig:,} significant at BH FDR <= {alpha} -> {output}"
+    )
+    return summary
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Summarize LDSC --rg logs with BH FDR across pairs.")
     parser.add_argument("--logs", nargs="*", default=[], help="results/ldsc_rg/{trait1}__{trait2}.log files")
     parser.add_argument("--alpha", type=float, default=0.05, help="BH FDR level (default: 0.05)")
     parser.add_argument("--output", "-o", required=True, help="Output TSV (results/ldsc_rg/rg_summary.tsv)")
     args = parser.parse_args()
-
-    summary = summarize(args.logs)
-    os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
-    summary.to_csv(args.output, sep="\t", index=False, na_rep="NA")
-    n_valid = int(summary["rg"].notna().sum())
-    n_sig = int((summary["FDR"] <= args.alpha).sum())
-    print(
-        f"[ldsc_rg_summary] {len(summary):,} pairs ({n_valid:,} with a valid rg) | "
-        f"{n_sig:,} significant at BH FDR <= {args.alpha} -> {args.output}"
-    )
+    write_summary(args.logs, args.alpha, args.output)
 
 
 if __name__ == "__main__":
