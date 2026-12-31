@@ -89,6 +89,10 @@ The **Last run** strip under the tab bar shows the latest run's status, target, 
     - Controls: minimum traits per intersection (default 2), number of intersections shown, sort order.
     - An inspector lists and exports the members of one intersection.
     - Genes come from the tab's gene columns. DNA: concordant, CpG ≤ 5 kb or GTEx brain eQTL genes. RNA: genes containing the SNP. Multi-Omics: those plus the RNA genes. A gene counts for a trait when at least one of its SNPs is significant there.
+  - **Chromosome pleiotropy track (hg19)** (DNA and RNA tabs): a lollipop plot of the filtered SNPs along the genome, with height = number of selected traits.
+    - Views: whole genome (alternating chromosome bands, ideogram strip) or a single chromosome with the real hg19 position in Mb (e.g. the MHC region on chr6).
+    - Controls: minimum traits (default 2), color by chromosome / Tag SNP vs. LD proxy (DNA) / Multi-Omics (DNA + RNA) SNPs, labels for the top K loci (one per region). Hover shows rsID, hg19 position, traits, genes and category. A *Loci in view* table exports the plotted SNPs (TSV).
+    - Positions are read only from local files, never online: the RNA annotation table and caches, then the LDSC HapMap3 LD-score reference. DNA tables store no SNP positions, so DNA SNPs outside those files are counted as "no local hg19 position". Optionally they can be drawn at their ASM CpG instead (approximate, open markers).
   - **SNP Effect & Direction Inspector** (DNA and RNA tabs): compares a selected SNP's effect across the traits where it is significant.
     - BETA/OR are harmonized to one reference allele (A1/A2 swaps and strand complements aligned; A/T and C/G SNPs resolved by allele frequency or flagged as strand-ambiguous).
     - Shows a concordance banner (Risk vs. Protective), a comparison table and a forest plot.
@@ -197,6 +201,7 @@ All paths are relative to the repository root, so the folder can move between a 
 │   ├── gwas_preview.py            # 10-row raw GWAS preview (dashboard)
 │   ├── rg_matrix.py               # Lower-triangular rg matrix (dashboard)
 │   ├── upset_plot.py              # Cross-trait UpSet plot (dashboard)
+│   ├── chr_pleiotropy_track.py    # hg19 chromosome pleiotropy track (dashboard)
 │   ├── rg_network.py              # Interactive rg network graph (dashboard)
 │   ├── run_pipeline.py            # Launcher used by the dashboard and run_pipeline.sbatch
 │   ├── run_pipeline.sbatch        # Slurm controller job

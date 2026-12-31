@@ -61,6 +61,7 @@ from rg_matrix import lower_triangle  # noqa: E402
 from gwas_preview import PREVIEW_ROWS, preview_gwas  # noqa: E402
 from upset_plot import clean_items, compute_upset, trait_item_sets, upset_figure  # noqa: E402
 from rg_network import build_rg_network, build_rg_network_figure  # noqa: E402
+import chr_pleiotropy_track as chr_track  # noqa: E402
 
 RUNS_DIR = ROOT / "logs" / "runs"
 # SNP effect inspector (DNA & RNA tabs): per-trait raw GWAS extracts, harmonized in snp_effects.py
@@ -122,6 +123,13 @@ RNA_GENE_SOURCES = {
     "Ensembl REST API (GRCh37)": "ensembl",
 }
 RNA_GENES_TABLE = ROOT / "results" / "rna" / "rna_sig_genes.tsv"
+# Chromosome Pleiotropy Track controls (label -> chr_pleiotropy_track argument)
+CHR_TRACK_COLORS = {
+    "Chromosome (alternating)": "chromosome",
+    "Tag SNP vs. LD proxy": "category",
+    "Highlight Multi-Omics (DNA + RNA)": "multiomics",
+}
+CHR_TRACK_SNP_SETS = {"All SNPs": None, "Tag SNPs only": chr_track.TAG_SNP, "LD proxies only": chr_track.LD_PROXY}
 # Main tabs in roadmap order. The active label lives in st.session_state[MAIN_TAB_KEY], so the
 # roadmap cards and "Next step" buttons can switch tabs; every tab still renders on each run.
 MAIN_TAB_KEY = "main_tab"
@@ -601,6 +609,172 @@ def upset_section(view: pd.DataFrame, prefix: str, traits: list, gene_sets: dict
         mime="text/tab-separated-values",
         key=f"{prefix}_upset_download",
     )
+
+
+def chr_position_stamps() -> tuple:
+    """(label, path, mtime) of every local hg19 SNP-position source that exists, in priority order;
+    keys the position cache so a new run or annotation refreshes it."""
+    rna_cfg = config.get("rna") or {}
+    ucsc_cache = ROOT / rna_cfg.get("ucsc_cache_file", "results/.cache/ucsc_hg19_genes_cache.json")
+    ensembl_cache = ROOT / rna_cfg.get("ensembl_cache_file", "results/.cache/ensembl_grch37_genes_cache.json")
+    ld_dir = ROOT / (config.get("ldsc") or {}).get("ld_ref_chr", "data/reference/LDscores/")
+    candidates = [
+        (chr_track.SRC_RNA_TABLE, RNA_GENES_TABLE),
+        (chr_track.SRC_DBSNP_CACHE, ucsc_cache.parent / chr_track.UCSC_POSITIONS_CACHE),
+        (chr_track.SRC_GENE_CACHE, ucsc_cache),
+        (chr_track.SRC_GENE_CACHE, ensembl_cache),
+    ]
+    stamps = [(label, str(path), path.stat().st_mtime) for label, path in candidates if path.is_file()]
+    ld_files = sorted(ld_dir.glob("*.l2.ldscore.gz")) if ld_dir.is_dir() else []
+    if ld_files:
+        stamps.append((chr_track.SRC_LDSC, str(ld_dir), max(f.stat().st_mtime for f in ld_files)))
+    return tuple(stamps)
+
+
+@st.cache_data(show_spinner="Reading local hg19 SNP positions (no online lookup)…")
+def local_snp_positions(snps: tuple, stamps: tuple) -> dict:
+    """{rsID: (chrom, pos, source)} for `snps` from local files only (see chr_position_stamps)."""
+    sources = []
+    for label, path, _ in stamps:
+        if label == chr_track.SRC_LDSC:
+            positions = chr_track.read_ldscore_positions(path, snps)
+        elif label == chr_track.SRC_RNA_TABLE:
+            positions = chr_track.read_table_positions(path)
+        else:
+            positions = chr_track.read_cache_positions(path)
+        sources.append((label, positions))
+    return chr_track.merge_position_sources(sources, snps)
+
+
+@st.cache_data(show_spinner=False)
+def dna_track_lookups(cpg_path: str, cpg_mtime: float, map_path: str, map_mtime: float) -> tuple:
+    """(CpG hg19 positions, ASM tag-SNP set) from the DNA reference tables."""
+    return chr_track.read_cpg_positions(cpg_path), chr_track.read_tag_snps(map_path)
+
+
+def chr_track_records(view: pd.DataFrame, track: str, positions: dict, cpg_fallback: bool) -> pd.DataFrame:
+    """Per-SNP records of a filtered Step 2 table for chr_pleiotropy_track (trait count = N selected)."""
+    selected = set(st.session_state.get(f"{track}_traits", []))
+    multi = dna_snps & rna_snps
+    cpg_coords, tags = {}, set()
+    if track == "dna":
+        dna_cfg = config.get("dna") or {}
+        cpg_path = ROOT / dna_cfg.get("cpg_coordinates", "data/annotations/cpg_coordinates_hg19.tsv")
+        map_path = ROOT / dna_cfg.get("mapping_table", "data/methylation/DNA_ASM_mapping_table.tsv")
+        cpg_coords, tags = dna_track_lookups(
+            str(cpg_path), cpg_path.stat().st_mtime if cpg_path.exists() else 0.0,
+            str(map_path), map_path.stat().st_mtime if map_path.exists() else 0.0,
+        )
+    rows = []
+    for row in view.itertuples(index=False):
+        hit = positions.get(row.SNP)
+        approximate = False
+        if hit is None and cpg_fallback and track == "dna":
+            cpg = chr_track.cpg_position(row.CPG_IDS, cpg_coords)
+            if cpg is not None:
+                hit, approximate = (cpg[0], cpg[1], chr_track.SRC_CPG), True
+        if track == "dna":
+            gene = row.CONCORDANT_GENES if row.CONCORDANT_GENES not in ("", "NA") else row.CPG_GENES_5KB
+            category = chr_track.TAG_SNP if row.SNP in tags else chr_track.LD_PROXY
+        else:
+            gene, category = row.GENES, None
+        rows.append({
+            "rsid": row.SNP, "chrom": hit[0] if hit else None, "pos": hit[1] if hit else None,
+            "trait_count": row.N_SELECTED, "traits": [t for t in row.TRAIT_LIST if t in selected],
+            "gene": gene, "category": category, "multi_omics": row.SNP in multi,
+            "pos_source": hit[2] if hit else "", "approximate": approximate,
+        })
+    return pd.DataFrame(rows, columns=chr_track.LOCI_COLUMNS)
+
+
+def chr_track_section(view: pd.DataFrame, track: str) -> None:
+    """hg19 Chromosome Pleiotropy Track (lollipop / ideogram) of a filtered Step 2 table.
+    Local coordinates only; widget keys {track}_chr_track_*."""
+    key = f"{track}_chr_track"
+    st.subheader("Chromosome pleiotropy track (hg19)")
+    if view.empty:
+        st.info("No SNPs in the table above. Relax the filters to see the chromosome track.")
+        return
+    positions = local_snp_positions(effect_universe, chr_position_stamps())
+
+    is_dna = track == "dna"
+    if is_dna:
+        c_set, c_fallback = st.columns([1, 2], vertical_alignment="bottom")
+        snp_set = c_set.selectbox("SNPs", list(CHR_TRACK_SNP_SETS), key=f"{key}_snp_set",
+                                  help="Tag SNP = ASM tag SNP of at least one CpG (DNA_ASM_mapping_table.tsv).")
+        cpg_fallback = c_fallback.checkbox(
+            "Place SNPs without a local hg19 position at their ASM CpG (approximate)", value=False,
+            key=f"{key}_cpg_fallback",
+            help="DNA tables store no SNP positions. Exact positions come from local files (LDSC HapMap3 "
+            "reference, RNA annotation table and caches); the others can be drawn at the lower-median hg19 "
+            "position of their linked CpGs (open markers; ASM SNPs can lie up to ~1 Mb from their CpG).",
+        )
+    else:
+        snp_set, cpg_fallback = "All SNPs", False
+    records = chr_track_records(view, track, positions, cpg_fallback)
+
+    views = [chr_track.ALL_CHROMOSOMES] + chr_track.present_chromosomes(records)
+    if st.session_state.get(f"{key}_view") not in views:
+        st.session_state[f"{key}_view"] = chr_track.ALL_CHROMOSOMES
+    max_n = max(int(view["N_SELECTED"].max()), 1)
+    min_key = f"{key}_min_traits"
+    st.session_state[min_key] = min(max(int(st.session_state.get(min_key, 2)), 1), max_n)
+    colors = list(CHR_TRACK_COLORS) if is_dna else [c for c, v in CHR_TRACK_COLORS.items() if v != "category"]
+
+    c_view, c_min, c_color, c_labels = st.columns([1.1, 1.2, 1.4, 1.1])
+    chosen_view = c_view.selectbox("View", views, key=f"{key}_view",
+                                   help="Whole genome, or one chromosome with its real hg19 position in Mb.")
+    if max_n > 1:
+        min_traits = c_min.slider("Minimum traits", 1, max_n, key=min_key,
+                                  help="Present in at least this many selected traits.")
+    else:
+        min_traits = 1
+        c_min.caption("Minimum traits: 1 (no SNP is shared by more than one selected trait).")
+    color_label = c_color.selectbox("Color / highlight", colors, key=f"{key}_color")
+    top_k = c_labels.slider("Peak labels (top K)", 0, 20, 8, key=f"{key}_labels")
+
+    data = chr_track.prepare_chr_track_data(records, min_traits, chosen_view, CHR_TRACK_SNP_SETS[snp_set])
+    st.plotly_chart(chr_track.build_chr_pleiotropy_figure(data, CHR_TRACK_COLORS[color_label], top_k),
+                    width="stretch", key=f"{key}_chart")
+
+    spanned = data.chromosomes_spanned
+    summary = (f"**{data.n_loci:,}** SNPs plotted on **{len(spanned)}** chromosome{'s' if len(spanned) != 1 else ''}"
+               f" · minimum {min_traits} selected trait{'s' if min_traits != 1 else ''}")
+    if data.n_loci:
+        sources = data.loci["pos_source"].value_counts()
+        summary += " · positions: " + ", ".join(f"{n:,} {label}" for label, n in sources.items())
+    st.markdown(summary)
+    notes = []
+    if data.n_unmapped:
+        hint = (" Tick *Place SNPs … at their ASM CpG* to draw them approximately." if is_dna and not cpg_fallback
+                else " Run the RNA gene annotation (RNA Methylation Only) to add positions." if not is_dna else "")
+        notes.append(f"{data.n_unmapped:,} SNP{'s' if data.n_unmapped != 1 else ''} passing the filters "
+                     f"{'have' if data.n_unmapped != 1 else 'has'} no local hg19 position and "
+                     f"{'are' if data.n_unmapped != 1 else 'is'} not plotted (no online lookup).{hint}")
+    if data.n_approximate:
+        notes.append(f"{data.n_approximate:,} SNPs are drawn at their ASM CpG position (open markers, approximate).")
+    if data.n_other_chrom:
+        notes.append(f"{data.n_other_chrom:,} SNPs passing the filters lie on other chromosomes.")
+    if notes:
+        st.caption(" ".join(notes))
+
+    with st.expander(f"Loci in view ({data.n_loci:,})"):
+        loci = data.loci.assign(
+            _o=data.loci["chrom"].map(chr_track.CHROM_ORDER.index),
+            traits=data.loci["traits"].map(", ".join),
+        ).sort_values(["trait_count", "_o", "pos"], ascending=[False, True, True])
+        columns = {"rsid": "rsID", "chrom": "chr", "pos": "pos (hg19)", "trait_count": "trait_count",
+                   "gene": "gene", "traits": "traits"}
+        if is_dna:
+            columns["category"] = "category"
+        columns.update({"multi_omics": "multi_omics", "pos_source": "position source"})
+        table = loci[list(columns)].rename(columns=columns)
+        st.dataframe(table, hide_index=True, width="stretch", height=min(400, 38 + 35 * max(len(table), 1)))
+        st.download_button(
+            "⬇️ Export loci (TSV)", table.to_csv(sep="\t", index=False).encode("utf-8"),
+            file_name=f"chromosome_track_{track}_{chosen_view.replace(' ', '_')}.tsv",
+            mime="text/tab-separated-values", key=f"{key}_download",
+        )
 
 
 @st.cache_data(show_spinner=False, max_entries=128)
@@ -1742,6 +1916,8 @@ with tab_dna:
                 ["SNP", "TRAITS_PRESENT", "CONCORDANT", "CONCORDANT_GENES", "CPG_GENES_5KB",
                  "GTEX_BRAIN_GENES", "MIN_FDR_BH"],
             )
+        with st.container(border=True):
+            chr_track_section(dna_view, "dna")
         snp_effect_inspector(dna_view, "dna", rna_snps, "RNA", effect_universe, effect_traits, gwas_files)
 
     next_step_footer(TAB_DNA, 'check the RNA m6A track, or move on to LDSC munging once the overlap results look right.')
@@ -1788,6 +1964,8 @@ with tab_rna:
                 {"Genes containing the SNP": rna_view["GENES"]},
                 ["SNP", "GENES", "TRAITS_PRESENT", "MIN_FDR_BH"],
             )
+        with st.container(border=True):
+            chr_track_section(rna_view, "rna")
         snp_effect_inspector(rna_view, "rna", dna_snps, "DNA", effect_universe, effect_traits, gwas_files)
 
     next_step_footer(TAB_RNA, 'compare the SNPs shared by both tracks, or move on to LDSC munging.')

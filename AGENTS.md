@@ -37,6 +37,7 @@ and usage live in `README.md`; do not duplicate them here. Claude Code loads thi
 | `scripts/gwas_preview.py` | Bounded 10-row raw GWAS preview (Pipeline tab) |
 | `scripts/rg_matrix.py` | Lower-triangular All-vs-all rg matrix data (`lower_triangle`, `RgMatrix.mask/gaps`) |
 | `scripts/rg_network.py` | rg Network Graph: `build_rg_network` (dedup, significance / abs(rg) / sign filters, node stats, deterministic weighted label-propagation clusters), `layout_positions` (seeded NumPy Fruchterman-Reingold or circular), `node_sizes`, `build_rg_network_figure`; pure NumPy/Plotly, no networkx |
+| `scripts/chr_pleiotropy_track.py` | Chromosome Pleiotropy Track: `HG19_LENGTHS`, `normalize_chrom`, `chrom_offsets`, local position readers (`read_table_positions`, `read_cache_positions`, `read_ldscore_positions`, `merge_position_sources`, `cpg_position`, `read_tag_snps`), `prepare_chr_track_data`, `build_chr_pleiotropy_figure`; no network code |
 | `scripts/upset_plot.py` | Cross-trait UpSet: `clean_items`, `trait_item_sets`, `compute_upset` (exclusive intersections), `upset_figure` (2x2 Plotly) |
 | `scripts/run_pipeline.py` | Launcher used by `app.py` and the sbatch controller (`python -m snakemake <target> --rerun-incomplete ...`) |
 | `scripts/run_pipeline.sbatch` | Slurm controller job (`--partition=irbio01`, log `logs/runs/controller_%j.log`) |
@@ -44,7 +45,7 @@ and usage live in `README.md`; do not duplicate them here. Claude Code loads thi
 | `patches/ldsc_python3.patch` | Patch for `../ldsc` (see invariants) |
 
 Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared helpers module):
-`test_annotate_rna_genes.py` (both RNA backends, offline fakes + 2 opt-in live classes), `test_gwas_preview.py`,
+`test_annotate_rna_genes.py` (both RNA backends, offline fakes + 2 opt-in live classes), `test_chr_pleiotropy_track.py`, `test_gwas_preview.py`,
 `test_gz_inputs.py` (.gz/.bgz across modules + LDSC munge), `test_job_status.py`, `test_ldsc_h2_summary.py`,
 `test_rg_matrix.py`, `test_rg_network.py`, `test_snp_effects.py`, `test_summary_writers.py` (in-process rg/h2 writers, >8,191-char inputs),
 `test_upset_plot.py`.
@@ -83,13 +84,19 @@ Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared
 - Step 2 tabs: pleiotropy tables loaded once (`load_pleiotropy`, `st.cache_data` keyed on mtime);
   `trait_sharing_filter` (keys `{dna,rna,multi}_traits`, `_known_traits`, `_min_n`; newly seen traits are
   auto-selected) -> search -> table + TSV export -> UpSet section (keys `{dna,rna,multiomics}_upset_*`) ->
-  SNP Effect & Direction Inspector (DNA and RNA tabs only). Multi-Omics = SNPs in both pleiotropy tables
+  Chromosome Pleiotropy Track and SNP Effect & Direction Inspector (DNA and RNA tabs only). Multi-Omics = SNPs in both pleiotropy tables
   (`load_multiomics`, trait list = union of both tracks). RNA source selectbox (key `rna_gene_source`,
   initialized from config at startup) lives in the RNA tab and applies to the next run.
 - UpSet: built in memory from the tab's filtered table and selected traits; each item counted once in its
   exact trait combination; genes count for a trait when any of their SNPs is significant there. DNA gene sets:
   `CONCORDANT_GENES` / `CPG_GENES_5KB` / `GTEX_BRAIN_GENES`; Multi-Omics adds RNA `GENES` mapped by SNP.
   No tag/proxy split is possible (the pleiotropy tables have no such column).
+- Chromosome Pleiotropy Track (`chr_track_section`, keys `{dna,rna}_chr_track_*`): built from the tab's filtered
+  table (y = `N_SELECTED`). hg19 positions come ONLY from local files, never HTTP (`chr_position_stamps` ->
+  cached `local_snp_positions`, priority: `rna_sig_genes.tsv` CHR/POS, UCSC rsID-position cache, UCSC / Ensembl gene
+  caches, LDSC LD-score files `ldsc.ld_ref_chr`). DNA tables have no SNP positions: unmatched DNA SNPs are
+  reported as unmapped, or (opt-in checkbox) drawn at the lower-median hg19 position of their CpGs, flagged
+  approximate. Tag SNP = `TAG_SNP` of `dna.mapping_table`; Multi-Omics = SNP in both pleiotropy tables.
 - rg tab: modes All-vs-All Matrix (lower triangle via `rg_matrix.lower_triangle`; diagonal trimmed; transparent
   overlay trace for NA / not-computed cells; `hoverongaps=False`), Target vs. Panel (forest plot) and Network
   Graph (`rg_network_section`; reuses the matrix trait selection; keys `rg_net_*`; edges red = positive / blue =
