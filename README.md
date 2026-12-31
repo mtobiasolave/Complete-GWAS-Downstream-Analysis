@@ -100,11 +100,12 @@ The **Last run** strip under the tab bar shows the latest run's status, target, 
   - **RNA gene annotation source** (RNA tab): UCSC Genome Browser (hg19 / GENCODE v19, default) or Ensembl REST API (GRCh37). Applies to the next RNA run; the tab shows which source annotated the current table.
 - **Candidate Explorer** (Step 2): narrows the SNPs of the DNA and RNA pleiotropy tables to a candidate set with three transparent filters. There are no weights or scores.
   - Filters (one compact box): **Minimum traits** (slider), **Must include trait(s)** (every listed trait must be present) and **Search rsID / Gene** (case-insensitive part of an rsID or mapped gene). Trait counts use every trait of the loaded tables.
+  - **Exclude extended MHC (chr6:25–34 Mb)** (toggle, off by default): a sensitivity check that drops SNPs located at GRCh37/hg19 chr6:25,000,000–34,000,000, so long-range LD across the HLA / histone clusters cannot dominate the candidates or the enrichment (its *Assay background* is then built from the non-MHC SNPs too). Positions come from local files only (the same sources as the chromosome track); a SNP without a local position is kept, and the funnel says how many. DNA SNPs outside the LDSC HapMap3 reference get their exact dbSNP hg19 position from the local UCSC rsID cache (`results/.cache/ucsc_hg19_rsid_positions.json`, git-ignored: copy it to another machine or those SNPs stay unchecked).
   - A filter funnel below the box shows each active filter, e.g. `7,368 SNPs loaded (DNA 4,813 · RNA 2,624; 69 in both) → ≥ 2 traits: 2,166 → Final: 2,166 SNPs (1,115 unique genes)`, plus the criteria summary.
   - *Candidate SNPs* table: one row per rsID with informational evidence columns (Layers = DNA + RNA / DNA only / RNA only, trait counts, Tag SNP, TSS ≤ 5 kb, Brain eQTL, TSS = eQTL, RNA Gene, gene(s), trait list) and a TSV download. Genes are cleaned (`NA` / `intergenic` dropped) and deduplicated case-insensitively (e.g. C2ORF15 / C2orf15 → C2orf15).
   - *Derived Candidate Genes* table: every mapped gene of the passing SNPs with supporting SNPs, trait count and evidence flags; TSV download and a plain gene list (.txt, one gene per line) for enrichment tools.
   - A live Sankey diagram shows the flow: *Detailed* (traits → SNPs → genes, top N SNPs) or *Compact* (traits → evidence layer → genes, top N genes).
-  - The current selection (SNPs, genes, criteria summary and both tables) is kept in the session for downstream features.
+  - The current selection (SNPs, genes, criteria summary, both tables, the Non-MHC setting and the matching assay background) is kept in the session for downstream features.
   - **Pathway & GO Enrichment (g:Profiler)**, below the Sankey: tests the candidate genes (or a pasted gene list) for over-representation with [g:Profiler](https://biit.cs.ut.ee/gprofiler/). Nothing is sent until you press **Run enrichment**, and only gene symbols are sent.
     - Settings: databases (GO:BP, GO:MF, GO:CC, Reactome, KEGG, WikiPathways), background (*Whole genome* or *Assay background* = all genes mapped to the loaded DNA and RNA SNPs, which accounts for the genes the assays can reach) and correction (BH FDR 5%, matching the pipeline, or g:Profiler's g:SCS 5%). *More info · Databases & settings* (next to the section title) opens a short guide to each database and these settings.
     - *GO driver terms only* collapses redundant GO hierarchy hits to g:Profiler's highlighted driver terms; Reactome, KEGG and WikiPathways terms are always kept.
@@ -214,7 +215,7 @@ All paths are relative to the repository root, so the folder can move between a 
 │   ├── rg_matrix.py               # Lower-triangular rg matrix (dashboard)
 │   ├── upset_plot.py              # Cross-trait UpSet plot (dashboard)
 │   ├── chr_pleiotropy_track.py    # hg19 chromosome pleiotropy track (dashboard)
-│   ├── candidate_explorer.py      # Candidate Explorer: 3-input filter, funnel, genes, Sankey (dashboard)
+│   ├── candidate_explorer.py      # Candidate Explorer: 3-input filter + Non-MHC toggle, funnel, genes, Sankey (dashboard)
 │   ├── gprofiler_enrichment.py    # On-demand g:Profiler GO / pathway enrichment + dot plot (dashboard)
 │   ├── rg_network.py              # Interactive rg network graph (dashboard)
 │   ├── run_pipeline.py            # Launcher used by the dashboard and run_pipeline.sbatch

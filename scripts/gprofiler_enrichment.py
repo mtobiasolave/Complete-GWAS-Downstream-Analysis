@@ -78,9 +78,9 @@ SOURCE_GUIDE = {
            "Community-curated biological and disease pathways, including syndrome / CNV gene sets."),
 }
 SETTINGS_GUIDE = (
-    "**Whole genome vs. Assay background:** *Whole genome* compares the input against all annotated human genes; "
-    "*Assay background* compares a filtered candidate subset against all loaded methylation-linked genes, to "
-    "control for assay coverage bias.",
+    "**Whole genome vs. Assay background:** *Whole genome* = all annotated human genes; *Assay background* = all "
+    "loaded methylation-linked genes (controls for assay coverage bias). *Exclude extended MHC* removes SNPs in "
+    "chr6:25–34 Mb (hg19) from both the candidate query and the assay background.",
     "**BH FDR vs. g:SCS:** *BH FDR* matches the pipeline's 5% FDR standard; *g:SCS* is g:Profiler's own "
     "correction, which accounts for the overlapping structure of annotated gene sets (such as GO trees) and is "
     "usually stricter.",

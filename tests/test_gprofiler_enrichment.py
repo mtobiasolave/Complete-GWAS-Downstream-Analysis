@@ -263,6 +263,30 @@ class CacheTest(unittest.TestCase):
         self.assertTrue(again.ok and not again.from_cache)
         self.assertEqual(len(s.calls), 2)
 
+    def test_non_mhc_background_never_reuses_full_background_cache(self):
+        """Candidate Explorer Non-MHC toggle: the assay background shrinks, so the cache key must change."""
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+        import candidate_explorer as ce
+        dna = pd.DataFrame([("rsA", "A", False, "", "HLA-A, GENE_A", ""), ("rsB", "B", False, "", "GENE_A, GENE_B", ""),
+                            ("rsC", "A", False, "", "HIST1H2BK", "")],
+                           columns=["SNP", "TRAITS_PRESENT", "CONCORDANT", "CONCORDANT_GENES", "CPG_GENES_5KB",
+                                    "GTEX_BRAIN_GENES"])
+        loci = ce.build_candidate_locus_table(dna, None)
+        pos = {"rsA": ("6", 29_910_000, "x"), "rsB": ("1", 1_000_000, "x"), "rsC": ("chr6", 27_100_000, "x")}
+        full, non_mhc = ce.background_genes(loci), ce.background_genes(loci, True, pos)
+        self.assertEqual((len(full), non_mhc), (4, ["GENE_A", "GENE_B"]))
+        s = FakeSession()
+        a = run(s, self.dir, domain_scope="custom_annotated", background=full)
+        b = run(s, self.dir, domain_scope="custom_annotated", background=non_mhc)
+        self.assertNotEqual(a.cache_key, b.cache_key)
+        self.assertFalse(b.from_cache)                                  # a fresh query, not the full-background entry
+        self.assertEqual(len(s.calls), 2)
+        self.assertEqual(s.calls[1]["json"]["background"], ["GENE_A", "GENE_B"])
+        self.assertEqual((a.settings["n_background"], b.settings["n_background"]), (4, 2))
+        self.assertEqual(len(os.listdir(self.dir)), 2)
+        again = run(s, self.dir, domain_scope="custom_annotated", background=list(reversed(non_mhc)))
+        self.assertTrue(again.from_cache and again.cache_key == b.cache_key)   # sorted set -> same key
+
     def test_failures_not_cached(self):
         s = FakeSession(requests.exceptions.ConnectionError("dns"))
         self.assertFalse(run(s, self.dir).ok)
@@ -418,7 +442,7 @@ class GuideTest(unittest.TestCase):
         self.assertTrue(all(r.count("|") == 3 for r in rows))          # no stray pipes inside cells
         bullets = [line for line in lines if line.startswith("- ")]
         self.assertEqual(len(bullets), 3)
-        for word in ("Assay background", "g:SCS", "GO driver terms only"):
+        for word in ("Assay background", "g:SCS", "GO driver terms only", "Exclude extended MHC", "chr6:25–34 Mb"):
             self.assertIn(word, md)
 
 

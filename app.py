@@ -137,7 +137,8 @@ CAND_SANKEY_MODES = {
     "Detailed: Traits → SNPs → Genes": "detailed",
     "Compact: Traits → Evidence Layer → Genes": "compact",
 }
-CAND_DEFAULTS = {"cand_exp_min_traits": 1, "cand_exp_required": [], "cand_exp_search": ""}
+CAND_DEFAULTS = {"cand_exp_min_traits": 1, "cand_exp_required": [], "cand_exp_search": "",
+                 "cand_exp_exclude_mhc": False}
 # st.session_state[CANDIDATE_SELECTION_KEY] = {snps, genes, criteria_summary, snps_df, genes_df, traits}: the
 # current Candidate Explorer result, read by downstream (enrichment) features
 CANDIDATE_SELECTION_KEY = "candidate_explorer_selection"
@@ -816,13 +817,18 @@ def candidate_locus_table(dna_mtime: float, rna_mtime: float, traits: tuple) -> 
 
 
 @st.cache_data(show_spinner=False, max_entries=64)
-def candidate_selection(dna_mtime: float, rna_mtime: float, traits: tuple, criteria: tuple) -> tuple:
-    """(passing SNPs, funnel, criteria summary, gene table, SNPs without a gene) for one filter set
-    (criteria = (min_traits, required_traits, gene_query))."""
-    snps, funnel, summary = cand.filter_candidates(candidate_locus_table(dna_mtime, rna_mtime, traits),
-                                                   cand.Criteria(*criteria))
+def candidate_selection(dna_mtime: float, rna_mtime: float, traits: tuple, criteria: tuple, stamps: tuple) -> tuple:
+    """(passing SNPs, funnel, criteria summary, gene table, SNPs without a gene, assay background genes) for one
+    filter set (criteria = (min_traits, required_traits, gene_query, exclude_mhc)). Local hg19 SNP positions
+    (same sources as the chromosome track; stamps = chr_position_stamps()) are read only when exclude_mhc."""
+    locus = candidate_locus_table(dna_mtime, rna_mtime, traits)
+    c = cand.Criteria(*criteria)
+    # sorted rsIDs = the chromosome track's effect_universe -> shares its local_snp_positions cache entry
+    positions = local_snp_positions(tuple(sorted(locus["rsid"])), stamps) if c.exclude_mhc else None
+    snps, funnel, summary = cand.filter_candidates(locus, c, positions)
     genes = cand.derive_candidate_genes(snps)
-    return snps, funnel, summary, genes.genes, genes.n_snps_without_gene
+    background = cand.background_genes(locus, c.exclude_mhc, positions)
+    return snps, funnel, summary, genes.genes, genes.n_snps_without_gene, background
 
 
 def check(flag) -> str:
@@ -863,18 +869,32 @@ def candidate_explorer_section() -> None:
                                      help="A SNP passes only if it is significant in every trait listed here.")
         query = c_search.text_input("Search rsID / Gene", key="cand_exp_search",
                                     help="Case-insensitive substring of the rsID or of any mapped gene.")
-    criteria = cand.Criteria(min_traits, tuple(required), query)
-    snps, funnel, summary, genes, n_without_gene = candidate_selection(
-        dna_mtime, rna_mtime, tuple(traits), (criteria.min_traits, criteria.required_traits, criteria.gene_query))
+        exclude_mhc = st.toggle(
+            "Exclude extended MHC (chr6:25–34 Mb)", key="cand_exp_exclude_mhc",
+            help="Sensitivity check: drops SNPs at GRCh37/hg19 chr6:25,000,000–34,000,000 so long-range LD across the "
+            "HLA / histone clusters cannot dominate the candidates and the pathway enrichment (its assay background "
+            "too). SNP positions come from local files only; SNPs without a local position are kept.")
+    criteria = cand.Criteria(min_traits, tuple(required), query, exclude_mhc)
+    snps, funnel, summary, genes, n_without_gene, background = candidate_selection(
+        dna_mtime, rna_mtime, tuple(traits),
+        (criteria.min_traits, criteria.required_traits, criteria.gene_query, criteria.exclude_mhc),
+        chr_position_stamps())
 
     with st.container(border=True, key="cand_exp_funnel"):
         st.markdown("**Filter funnel** · " + cand.format_funnel(funnel))
         st.caption(f"Criteria: {summary}")
+        if criteria.exclude_mhc:
+            unmapped = funnel["mhc_unmapped"]
+            st.caption(f"Non-MHC filter: {funnel['mhc_excluded']:,} SNP{'' if funnel['mhc_excluded'] == 1 else 's'} "
+                       f"with a local hg19 position in chr6:25–34 Mb excluded. "
+                       + (f"{unmapped:,} of the {funnel['final']:,} passing SNPs have no local hg19 position and were "
+                          "kept unchecked." if unmapped else "Every passing SNP has a local hg19 position."))
 
     gene_list = genes["gene"].tolist()
     st.session_state[CANDIDATE_SELECTION_KEY] = {
         "snps": sorted(snps["rsid"]), "genes": sorted(gene_list, key=str.casefold),
         "criteria_summary": summary, "snps_df": snps, "genes_df": genes, "traits": traits,
+        "exclude_mhc": criteria.exclude_mhc, "background_genes": background,
     }
     st.caption(f"Active candidate set: **{len(snps):,} SNP{'' if len(snps) == 1 else 's'} · "
                f"{len(gene_list):,} mapped gene{'' if len(gene_list) == 1 else 's'}**, ready for downstream enrichment.")
@@ -941,16 +961,18 @@ def candidate_explorer_section() -> None:
                   "Middle column = evidence layer of each SNP-gene link (a DNA gene takes its strongest DNA evidence: "
                   "concordant > brain eQTL > TSS ≤ 5 kb); ribbon width = number of SNPs.")
         st.caption(legend)
-    gprofiler_section(st.session_state[CANDIDATE_SELECTION_KEY], cand.merge_genes(*locus["genes"]))
+    gprofiler_section(st.session_state[CANDIDATE_SELECTION_KEY])
 
 
 def gprof_go_driver(row) -> str:
     return ("✓" if row["highlighted"] else "—") if str(row["source"]).startswith("GO:") else "n/a"
 
 
-def gprofiler_section(selection: dict, universe: list) -> None:
+def gprofiler_section(selection: dict) -> None:
     """On-demand g:Profiler enrichment of the Candidate Explorer genes (keys cand_exp_gprof_*). Queries only on
-    the Run button; results are cached on disk (results/.cache/gprofiler/) and kept in session state."""
+    the Run button; results are cached on disk (results/.cache/gprofiler/) and kept in session state. The assay
+    background is selection["background_genes"] (non-MHC when selection["exclude_mhc"])."""
+    universe, non_mhc = selection["background_genes"], selection["exclude_mhc"]
     st.divider()
     c_title, c_guide = st.columns([3, 1], vertical_alignment="center")
     c_title.subheader("Pathway & GO Enrichment (g:Profiler)")
@@ -972,7 +994,8 @@ def gprofiler_section(selection: dict, universe: list) -> None:
     custom_genes = gprof.clean_genes(custom_text)
     if use_custom and custom_genes:
         genes = custom_genes
-        st.caption(f"Input: **{len(genes):,} unique gene{'' if len(genes) == 1 else 's'}** from the custom list")
+        st.caption(f"Input: **{len(genes):,} unique gene{'' if len(genes) == 1 else 's'}** from the custom list "
+                   "(not filtered by the Candidate Explorer filters or the Non-MHC toggle)")
     else:
         genes = gprof.clean_genes(selection["genes"])
         st.caption(f"Input: **{len(genes):,} unique gene{'' if len(genes) == 1 else 's'}** from "
@@ -987,9 +1010,11 @@ def gprofiler_section(selection: dict, universe: list) -> None:
     domain_scope = c_bg.selectbox(
         "Background", list(gprof.DOMAIN_SCOPES), key="cand_exp_gprof_background",
         format_func=lambda s: ("Whole genome (annotated)" if s == "annotated"
+                               else f"Assay background ({len(universe):,} non-MHC methylation genes)" if non_mhc
                                else f"Assay background (all {len(universe):,} loaded methylation genes)"),
         help="Whole genome: all annotated human genes. Assay background: only the genes mapped to any SNP of the "
-        "loaded DNA ASM and RNA m6A tables (corrects for the genes the assays can reach).")
+        "loaded DNA ASM and RNA m6A tables (corrects for the genes the assays can reach); with *Exclude extended "
+        "MHC* on, only genes of the SNPs outside chr6:25–34 Mb.")
     method = c_method.selectbox("Multiple-testing correction", list(gprof.METHODS), key="cand_exp_gprof_method",
                                 format_func=lambda m: "BH FDR (5%)" if m == "fdr" else "g:SCS (5%)",
                                 help="BH FDR matches the pipeline's correction; g:SCS is g:Profiler's default.")
@@ -1001,7 +1026,10 @@ def gprofiler_section(selection: dict, universe: list) -> None:
                        disabled=not genes or not sources)
 
     background = universe if domain_scope == "custom_annotated" else None
-    current_key = gprof.query_key(genes, sources, domain_scope, background, method) if genes and sources else ""
+    # Disk cache key = request hash (incl. the sorted background); the stale check also tracks the Non-MHC toggle,
+    # so flipping it always flags the shown result even when the request itself is unchanged.
+    current_key = (gprof.query_key(genes, sources, domain_scope, background, method) + f"|non_mhc={non_mhc}"
+                   if genes and sources else "")
     stored = st.session_state.get(GPROF_RESULT_KEY)
     # "Re-query (ignore cache)" sets this flag (on_click); it applies only to the settings it was shown for
     refresh = (bool(st.session_state.pop("cand_exp_gprof_refresh_clicked", False)) and bool(stored)
@@ -1010,7 +1038,7 @@ def gprofiler_section(selection: dict, universe: list) -> None:
         with st.spinner("Querying g:Profiler…" if refresh else "Running g:Profiler enrichment…"):
             result = gprof.run_gprofiler_enrichment(genes, sources, domain_scope, background, method,
                                                     cache_dir=GPROF_CACHE_DIR, force_refresh=refresh)
-        stored = {"key": current_key, "result": result}
+        stored = {"key": current_key, "result": result, "non_mhc": non_mhc}
         st.session_state[GPROF_RESULT_KEY] = stored
     if not stored:
         st.caption("Choose databases and a background, then press **Run enrichment** (nothing is sent until then; "
@@ -1018,8 +1046,8 @@ def gprofiler_section(selection: dict, universe: list) -> None:
         return
     result = stored["result"]
     if stored["key"] != current_key:
-        st.caption("Candidate selection or enrichment settings changed since the last run — click **Run enrichment** "
-                   "to refresh. Showing the previous results.")
+        st.caption("Candidate selection, Non-MHC toggle or enrichment settings changed since the last run — click "
+                   "**Run enrichment** to refresh. Showing the previous results.")
     if not result.ok:
         st.error(result.error)
         return
@@ -1027,7 +1055,7 @@ def gprofiler_section(selection: dict, universe: list) -> None:
     shown = gprof.filter_enrichment_results(result.terms, driver_only=driver_only)
     settings = result.settings
     bg_text = ("whole genome (annotated)" if settings["domain_scope"] == "annotated"
-               else f"assay background ({settings['n_background']:,} genes)")
+               else f"{'non-MHC ' if stored.get('non_mhc') else ''}assay background ({settings['n_background']:,} genes)")
     origin = (f"Loaded from local cache ({result.timestamp})" if result.from_cache
               else "Live g:Profiler query · saved to cache" + (" (via environment proxy)" if result.via_proxy else ""))
     count = f"{result.n_terms:,} enriched term{'' if result.n_terms == 1 else 's'}"
@@ -1878,9 +1906,9 @@ def inject_styles() -> None:
         [class*="st-key-next_step_"][class*="_stage"] button:hover {{ filter: brightness(0.92); color: #ffffff; }}
 
         /* g:Profiler "Database guide" popover body: compact text so table + notes fit without inner scrolling */
-        .st-key-cand_exp_gprof_guide_body [data-testid="stMarkdownContainer"] {{ font-size: 0.8rem; line-height: 1.4; }}
-        .st-key-cand_exp_gprof_guide_body th, .st-key-cand_exp_gprof_guide_body td {{ padding: 0.25rem 0.5rem; }}
-        .st-key-cand_exp_gprof_guide_body li {{ margin: 0 0 0.25rem 0; }}
+        .st-key-cand_exp_gprof_guide_body [data-testid="stMarkdownContainer"] {{ font-size: 0.8rem; line-height: 1.3; }}
+        .st-key-cand_exp_gprof_guide_body th, .st-key-cand_exp_gprof_guide_body td {{ padding: 0.2rem 0.5rem; }}
+        .st-key-cand_exp_gprof_guide_body li {{ margin: 0 0 0.15rem 0; }}
         </style>"""
     )
 

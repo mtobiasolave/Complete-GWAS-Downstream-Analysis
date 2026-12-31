@@ -190,6 +190,120 @@ class FilterTest(unittest.TestCase):
         self.assertEqual(ce.filter_candidates(None)[1]["total"], 0)
 
 
+# Local hg19 positions {rsid: (chrom, pos, source)} around the extended-MHC boundaries (chr6:25,000,000-34,000,000)
+POS = {
+    "rs1": ("chr6", 30_000_000, "LDSC"),      # inside -> excluded (only SNP of GNL3, ITIH4, PBRM1)
+    "rs2": (6, 25_000_000, "LDSC"),           # start, inclusive -> excluded (CTNND1)
+    "rs3": ("6.0", 34_000_000, "LDSC"),       # end, inclusive -> excluded (no genes)
+    "rs4": ("CHR6", 34_000_001, "LDSC"),      # just after -> kept
+    "rs5": ("chr6", 24_999_999, "LDSC"),      # just before -> kept
+    "rs6": ("7", 28_000_000, "LDSC"),         # other chromosome inside the bp window -> kept
+    "rs7": ("chr6", float("nan"), "LDSC"),    # no valid position -> kept (unmapped)
+}
+
+
+class MhcTest(unittest.TestCase):
+    def setUp(self):
+        self.df = table()
+
+    def test_constants_and_chrom_normalization(self):
+        self.assertEqual((ce.MHC_CHROM, ce.MHC_START_HG19, ce.MHC_END_HG19), ("6", 25_000_000, 34_000_000))
+        for value in ("6", 6, "chr6", "CHR6", "6.0", 6.0, " chr6 "):
+            with self.subTest(value=value):
+                self.assertEqual(ce.chrom_id(value), "6")
+        self.assertEqual(ce.chrom_id("chrX"), "X")
+        for value in (None, float("nan"), "", "chr6_ssto_hap7", "MT", 25):
+            with self.subTest(value=value):
+                self.assertIsNone(ce.chrom_id(value))
+
+    def test_boundaries(self):
+        cases = [(("chr6", 24_999_999), False), (("chr6", 25_000_000), True), (("6", 29_500_000), True),
+                 ((6, 34_000_000), True), (("chr6", 34_000_001), False), (("chr7", 28_000_000), False),
+                 (("6", "30000000"), True), (("6", "30000000.0"), True), (("6", None), False),
+                 (("6", float("nan")), False), (("6", "abc"), False), (("6", 30_000_000.5), False)]
+        for (chrom, pos), expected in cases:
+            with self.subTest(chrom=chrom, pos=pos):
+                self.assertIs(ce.in_extended_mhc(chrom, pos), expected)
+        self.assertEqual({r: ce.mhc_status(r, POS) for r in sorted(POS)},
+                         {"rs1": ce.MHC_IN, "rs2": ce.MHC_IN, "rs3": ce.MHC_IN, "rs4": ce.MHC_OUT,
+                          "rs5": ce.MHC_OUT, "rs6": ce.MHC_OUT, "rs7": ce.MHC_UNMAPPED})
+        self.assertEqual(ce.mhc_status("rs_missing", POS), ce.MHC_UNMAPPED)
+        self.assertEqual(ce.mhc_status("rs1", None), ce.MHC_UNMAPPED)
+        self.assertEqual(ce.mhc_status("rs1", {"rs1": ("chr6",)}), ce.MHC_UNMAPPED)
+
+    def test_default_off_is_identical(self):
+        for kw in ({}, {"min_traits": 2}, {"required_traits": ["B"], "gene_query": "gnl"}):
+            with self.subTest(kw=kw):
+                base = ce.filter_candidates(self.df, **kw)
+                with_pos = ce.filter_candidates(self.df, positions=POS, **kw)
+                pd.testing.assert_frame_equal(base[0], with_pos[0])
+                self.assertEqual(base[1:], with_pos[1:])
+                self.assertNotIn("mhc_excluded", base[1])
+        snps, funnel, summary = ce.filter_candidates(self.df, positions=POS)
+        self.assertEqual(ce.format_funnel(funnel), "7 SNPs loaded (DNA 5 · RNA 4; 2 in both) → Final: 7 SNPs "
+                                                   "(10 unique genes)")
+        self.assertEqual(summary, "All loaded SNPs (no filters active)")
+        self.assertEqual(ce.background_genes(self.df), ce.merge_genes(*self.df["genes"]))
+        self.assertEqual(ce.background_genes(self.df, False, POS), ce.background_genes(self.df))
+
+    def test_exclude_mhc(self):
+        snps, funnel, summary = ce.filter_candidates(self.df, ce.Criteria(exclude_mhc=True), POS)
+        self.assertEqual(sorted(snps["rsid"]), ["rs4", "rs5", "rs6", "rs7"])
+        self.assertEqual(list(snps.columns), ce.LOCUS_COLUMNS)               # column contract unchanged
+        self.assertEqual((funnel["mhc_excluded"], funnel["mhc_unmapped"], funnel["final"]), (3, 1, 4))
+        self.assertEqual(funnel["steps"], [("Non-MHC (−3 in chr6:25–34 Mb)", 4)])
+        self.assertEqual(funnel["genes"], 6)               # C2orf15, CCDC157, LIPT1, TSGA10, SND1, NCAM1
+        self.assertEqual(summary, "Excl. extended MHC (chr6:25–34 Mb)")
+        self.assertEqual(ce.format_funnel(funnel), "7 SNPs loaded (DNA 5 · RNA 4; 2 in both) → Non-MHC (−3 in "
+                                                   "chr6:25–34 Mb): 4 → Final: 4 SNPs (6 unique genes)")
+        genes = ce.derive_candidate_genes(snps).genes["gene"].tolist()
+        self.assertEqual(sorted(genes, key=str.casefold), ["C2orf15", "CCDC157", "LIPT1", "NCAM1", "SND1", "TSGA10"])
+        for gone in ("GNL3", "ITIH4", "PBRM1", "CTNND1"):
+            self.assertNotIn(gone, genes)
+
+    def test_exclude_mhc_with_other_filters(self):
+        snps, funnel, summary = ce.filter_candidates(self.df, ce.Criteria(2, (), "", True), POS)
+        self.assertEqual(sorted(snps["rsid"]), ["rs4", "rs6", "rs7"])
+        self.assertEqual(funnel["steps"], [("Non-MHC (−3 in chr6:25–34 Mb)", 4), ("≥ 2 traits", 3)])
+        self.assertEqual(summary, "Minimum traits >= 2 | Excl. extended MHC (chr6:25–34 Mb)")
+        self.assertEqual(funnel["mhc_unmapped"], 1)                          # rs7 passes and has no position
+        _, funnel, _ = ce.filter_candidates(self.df, ce.Criteria(gene_query="ncam", exclude_mhc=True), POS)
+        self.assertEqual((funnel["final"], funnel["mhc_unmapped"]), (1, 0))
+
+    def test_missing_positions_keep_everything(self):
+        for positions in (None, {}, {"rs1": (None, None, "x")}):
+            with self.subTest(positions=positions):
+                snps, funnel, summary = ce.filter_candidates(self.df, exclude_mhc=True, positions=positions)
+                self.assertEqual(len(snps), 7)
+                self.assertEqual((funnel["mhc_excluded"], funnel["mhc_unmapped"]), (0, 7))
+                self.assertEqual(summary, ce.MHC_LABEL)
+        empty, funnel, _ = ce.filter_candidates(table(traits=[]), exclude_mhc=True, positions=POS)
+        self.assertTrue(empty.empty)
+        self.assertEqual((funnel["mhc_excluded"], funnel["mhc_unmapped"], funnel["final"]), (0, 0, 0))
+
+    def test_background_genes(self):
+        self.assertEqual(len(ce.background_genes(self.df)), 10)
+        non_mhc = ce.background_genes(self.df, True, POS)
+        self.assertEqual(non_mhc, ["C2orf15", "CCDC157", "LIPT1", "NCAM1", "SND1", "TSGA10"])
+        # background ignores trait / search filters but a gene stays if any non-MHC SNP maps to it
+        dna = pd.DataFrame([("rsA", "A", False, "", "HLA-A, GENE1", ""), ("rsB", "B", False, "", "GENE1", ""),
+                            ("rsC", "A", False, "", "HIST1H2BK", "")], columns=DNA.columns)
+        loci = ce.build_candidate_locus_table(dna, None)
+        pos = {"rsA": ("6", 29_910_000, "x"), "rsB": ("1", 1_000_000, "x"), "rsC": ("6", 27_100_000, "x")}
+        self.assertEqual(ce.background_genes(loci, True, pos), ["GENE1"])
+        self.assertEqual(ce.background_genes(loci, False, pos), ["GENE1", "HIST1H2BK", "HLA-A"])
+        self.assertEqual(ce.background_genes(None, True, pos), [])
+
+    def test_sankey_follows_filter(self):
+        snps, _, _ = ce.filter_candidates(self.df, exclude_mhc=True, positions=POS)
+        for mode in ("detailed", "compact"):
+            with self.subTest(mode=mode):
+                s = sankey(ce.build_candidate_sankey_figure(snps, mode))
+                labels = set(s.node.label)
+                self.assertFalse({"rs1", "rs2", "rs3", "GNL3", "ITIH4", "PBRM1", "CTNND1"} & labels)
+                self.assertIn("NCAM1", labels)
+
+
 class GeneTest(unittest.TestCase):
     def test_aggregation(self):
         snps, _, _ = ce.filter_candidates(table(), min_traits=2)

@@ -38,7 +38,7 @@ and usage live in `README.md`; do not duplicate them here. Claude Code loads thi
 | `scripts/rg_matrix.py` | Lower-triangular All-vs-all rg matrix data (`lower_triangle`, `RgMatrix.mask/gaps`) |
 | `scripts/rg_network.py` | rg Network Graph: `build_rg_network` (dedup, significance / abs(rg) / sign filters, node stats, deterministic weighted label-propagation clusters), `layout_positions` (seeded NumPy Fruchterman-Reingold or circular), `node_sizes`, `build_rg_network_figure`; pure NumPy/Plotly, no networkx |
 | `scripts/chr_pleiotropy_track.py` | Chromosome Pleiotropy Track: `HG19_LENGTHS`, `normalize_chrom`, `chrom_offsets`, local position readers (`read_table_positions`, `read_cache_positions`, `read_ldscore_positions`, `merge_position_sources`, `cpg_position`, `read_tag_snps`), `prepare_chr_track_data`, `build_chr_pleiotropy_figure`; no network code |
-| `scripts/candidate_explorer.py` | Candidate Explorer: `build_candidate_locus_table` (one row per rsID, DNA + RNA, informational evidence attributes), `Criteria` (`min_traits`, `required_traits`, `gene_query`) + `filter_candidates` (fixed order, funnel dict, criteria summary), `format_funnel`, `derive_candidate_genes`, `build_candidate_sankey_figure` (`SankeyBuilder`, detailed / compact); no weights, no network code |
+| `scripts/candidate_explorer.py` | Candidate Explorer: `build_candidate_locus_table` (one row per rsID, DNA + RNA, informational evidence attributes), `Criteria` (`min_traits`, `required_traits`, `gene_query`, `exclude_mhc`) + `filter_candidates` (fixed order, funnel dict, criteria summary; optional `positions`), extended-MHC helpers (`MHC_*`, `chrom_id`, `in_extended_mhc`, `mhc_status`, `background_genes`; reuses `chr_pleiotropy_track.normalize_chrom` / `parse_position`), `format_funnel`, `derive_candidate_genes`, `build_candidate_sankey_figure` (`SankeyBuilder`, detailed / compact); no weights, no network code |
 | `scripts/gprofiler_enrichment.py` | On-demand g:Profiler enrichment (Candidate Explorer): `build_payload` / `query_key` (SHA-256), `run_gprofiler_enrichment` (POST g:GOSt via `rna_genes_common.create_session`, never raises -> `EnrichmentResult`), `parse_gprofiler_results`, `filter_enrichment_results`, `build_enrichment_dotplot`; cache `results/.cache/gprofiler/` |
 | `scripts/upset_plot.py` | Cross-trait UpSet: `clean_items`, `trait_item_sets`, `compute_upset` (exclusive intersections), `upset_figure` (2x2 Plotly) |
 | `scripts/run_pipeline.py` | Launcher used by `app.py` and the sbatch controller (`python -m snakemake <target> --rerun-incomplete ...`) |
@@ -114,15 +114,30 @@ Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared
   (DNA / RNA / both counts) -> one step per active filter -> `Final: X SNPs (Y unique genes)`; criteria summary e.g.
   "Minimum traits >= 2 | Must include trait(s): A | Search: x", or "All loaded SNPs (no filters active)". Sankey modes
   detailed / compact; nodes use `align="left"` (columns stay fixed when a node has no outgoing link).
+- Non-MHC sensitivity toggle (`cand_exp_exclude_mhc`, default off = baseline unchanged): `Criteria.exclude_mhc` drops
+  SNPs with a local GRCh37/hg19 position in the extended MHC, `MHC_CHROM = "6"`, `MHC_START_HG19 = 25_000_000` to
+  `MHC_END_HG19 = 34_000_000` (both inclusive; `in_extended_mhc`, chromosome via `chrom_id`: 6 / "chr6" / "6.0" -> "6").
+  Applied first (funnel step `Non-MHC (−N in chr6:25–34 Mb)`), but appended last to the criteria summary
+  (`Excl. extended MHC (chr6:25–34 Mb)`). SNP positions = the chromosome track's local sources (`local_snp_positions`
+  + `chr_position_stamps`, same priority), never TSS / CpG positions, never HTTP at render time. A SNP without a
+  local position is KEPT (`mhc_status` = unmapped) and counted in `funnel["mhc_unmapped"]` (caption). DNA tables
+  have no SNP coordinates: DNA positions come from LDSC HapMap3 and from `ucsc_hg19_rsid_positions.json`, which
+  also holds exact dbSNP positions of the DNA SNPs missing from HapMap3 (filled once by a UCSC `/search` lookup with
+  `rna_genes_ucsc.resolve_positions`; the cache is git-ignored, so a fresh checkout or the HPC needs it copied or
+  re-filled, otherwise those SNPs count as unmapped).
 - Downstream handoff contract: `st.session_state["candidate_explorer_selection"]` (`CANDIDATE_SELECTION_KEY`) =
-  `{snps: sorted rsIDs, genes: sorted symbols, criteria_summary: str, snps_df, genes_df, traits: counted traits}`,
-  rewritten on every run of the tab. Downstream features read it; keep the keys stable.
+  `{snps: sorted rsIDs, genes: sorted symbols, criteria_summary: str, snps_df, genes_df, traits: counted traits,
+  exclude_mhc: bool, background_genes: assay background (every mapped gene of the loaded SNPs before trait / search
+  filters, non-MHC SNPs only when exclude_mhc)}`, rewritten on every run of the tab. Downstream features read it; keep the keys stable.
 - Pathway & GO Enrichment (g:Profiler) at the bottom of the Candidate Explorer tab (`gprofiler_section`, keys
   `cand_exp_gprof_*`, result in session state `cand_exp_gprof_result` = {key: query hash, result}): input = handoff
   `genes` (or a pasted list from the collapsed expander), queried ONLY on *Run enrichment* (never on widget changes).
   Settings: databases (`GO:BP`, `GO:MF`, `GO:CC`, `REAC`, `KEGG`, `WP`; default GO:BP + REAC + KEGG), background
   `annotated` (whole genome) or `custom_annotated` (assay background = every mapped gene of the loaded locus table),
-  correction `fdr` (BH, default) or `g_SCS`, threshold 0.05. Payload always has `no_evidences: false` (per-term
+  correction `fdr` (BH, default) or `g_SCS`, threshold 0.05. The assay background is the handoff `background_genes`
+  (label shows its count, "non-MHC" when the toggle is on); a pasted custom list is never SNP-filtered. The disk cache
+  key hashes the sorted background, and the stale check key adds `|non_mhc=<bool>` so flipping the toggle always
+  flags the shown result. Payload always has `no_evidences: false` (per-term
   `intersections`) and `highlight: true` (without it g:Profiler returns no `highlighted` flag). Exact overlapping genes:
   `intersections[i]` aligns with `meta.genes_metadata.query.<q>.ensgs` (deduplicated, unrecognised symbols removed),
   mapped back to input symbols via `mapping`; never align it with `meta.query_metadata.queries`. *GO driver terms only*

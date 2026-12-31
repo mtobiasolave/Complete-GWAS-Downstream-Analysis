@@ -11,6 +11,8 @@ results/rna/pleiotropy_rna.tsv):
   DNA: SNP, TRAITS_PRESENT (or TRAIT_LIST), CONCORDANT, CONCORDANT_GENES, CPG_GENES_5KB, GTEX_BRAIN_GENES
   RNA: SNP, TRAITS_PRESENT (or TRAIT_LIST), GENES
 Tag SNPs: rsIDs listed as TAG_SNP in the DNA ASM mapping table (passed in as a set).
+Optional Non-MHC sensitivity filter: SNP hg19 positions ({rsid: (chrom, pos, ...)}) come from the local
+sources of the Chromosome Pleiotropy Track (chr_pleiotropy_track readers); SNPs without a position are kept.
 """
 
 import re
@@ -18,6 +20,8 @@ from dataclasses import dataclass
 
 import pandas as pd
 import plotly.graph_objects as go
+
+from chr_pleiotropy_track import normalize_chrom, parse_position
 
 LAYER_BOTH, LAYER_DNA, LAYER_RNA = "DNA + RNA", "DNA only", "RNA only"
 LAYER_ORDER = {LAYER_BOTH: 0, LAYER_DNA: 1, LAYER_RNA: 2}
@@ -51,6 +55,14 @@ LOCUS_COLUMNS = [
 ]
 GENE_COLUMNS = ["gene", "layers", "passing_snps_count", "trait_count", "has_tag_snp", "has_tss", "has_eqtl",
                 "has_tss_eqtl_concordant", "has_rna_overlap", "supporting_snps", "traits"]
+
+# Extended MHC (GRCh37 / hg19), both ends inclusive: chr6:25,000,000-34,000,000. Long-range LD across the
+# HLA / histone clusters can make this region dominate psychiatric GWAS candidate lists and enrichment.
+MHC_CHROM = "6"
+MHC_START_HG19 = 25_000_000
+MHC_END_HG19 = 34_000_000
+MHC_LABEL = "Excl. extended MHC (chr6:25–34 Mb)"
+MHC_IN, MHC_OUT, MHC_UNMAPPED = "mhc", "outside", "unmapped"
 
 
 # ---------------------------------------------------------------------------
@@ -202,16 +214,63 @@ def sort_candidates(df):
 
 
 # ---------------------------------------------------------------------------
-# 2. Filter (three global inputs) + funnel
+# Extended MHC (Non-MHC sensitivity filter)
+# ---------------------------------------------------------------------------
+
+def chrom_id(value):
+    """'6' / 6 / 'chr6' / 'CHR6' / '6.0' / 6.0 -> '6'; 'X' / 'chrX' -> 'X'; anything else -> None."""
+    chrom = normalize_chrom(value)
+    return chrom[3:] if chrom else None
+
+
+def in_extended_mhc(chrom, pos):
+    """True only for a valid hg19 position on chr6 within MHC_START_HG19..MHC_END_HG19 (inclusive)."""
+    if chrom_id(chrom) != MHC_CHROM:
+        return False
+    position = parse_position(pos, "chr" + MHC_CHROM)
+    return position is not None and MHC_START_HG19 <= position <= MHC_END_HG19
+
+
+def mhc_status(rsid, positions):
+    """MHC_IN / MHC_OUT, or MHC_UNMAPPED when `positions` ({rsid: (chrom, pos, ...)}) has no valid hg19
+    position for the SNP (such SNPs are never excluded)."""
+    hit = (positions or {}).get(rsid)
+    if not hit or len(hit) < 2:
+        return MHC_UNMAPPED
+    chrom = chrom_id(hit[0])
+    if chrom is None or parse_position(hit[1], "chr" + chrom) is None:
+        return MHC_UNMAPPED
+    return MHC_IN if in_extended_mhc(hit[0], hit[1]) else MHC_OUT
+
+
+def mhc_mask(locus_df, positions):
+    """Boolean Series (index of locus_df): True = keep (outside the extended MHC or no local position)."""
+    if locus_df is None or not len(locus_df):
+        return pd.Series(dtype=bool)
+    return locus_df["rsid"].map(lambda r: mhc_status(r, positions) != MHC_IN).astype(bool)
+
+
+def background_genes(locus_df, exclude_mhc=False, positions=None):
+    """Assay background for enrichment: every mapped gene of the loaded SNPs (before trait / search filters),
+    restricted to the SNPs kept by the Non-MHC filter when exclude_mhc. A gene stays if any kept SNP maps to it."""
+    if locus_df is None or not len(locus_df):
+        return []
+    df = locus_df[mhc_mask(locus_df, positions)] if exclude_mhc else locus_df
+    return merge_genes(*df["genes"])
+
+
+# ---------------------------------------------------------------------------
+# 2. Filter (three global inputs + optional Non-MHC toggle) + funnel
 # ---------------------------------------------------------------------------
 
 @dataclass
 class Criteria:
-    """The three filter inputs: minimum number of counted traits, traits that must all be present, and a
-    case-insensitive substring of the rsID or of any mapped gene."""
+    """The filter inputs: minimum number of counted traits, traits that must all be present, a case-insensitive
+    substring of the rsID or of any mapped gene, and the Non-MHC sensitivity toggle (default off)."""
     min_traits: int = 1
     required_traits: tuple = ()
     gene_query: str = ""
+    exclude_mhc: bool = False
 
     def __post_init__(self):
         if int(self.min_traits) < 1:
@@ -219,18 +278,21 @@ class Criteria:
         self.min_traits = int(self.min_traits)
         self.required_traits = tuple(sorted(set(self.required_traits or ())))
         self.gene_query = (self.gene_query or "").strip()
+        self.exclude_mhc = bool(self.exclude_mhc)
 
 
 def unique_gene_count(df):
     return len({g.casefold() for genes in df["genes"] for g in genes}) if len(df) else 0
 
 
-def filter_candidates(locus_df, criteria=None, **kwargs):
-    """Apply the active filters in a fixed order (minimum traits -> must include -> search).
+def filter_candidates(locus_df, criteria=None, positions=None, **kwargs):
+    """Apply the active filters in a fixed order (Non-MHC -> minimum traits -> must include -> search).
 
-    Returns (filtered_snps_df, funnel, criteria_summary). funnel = {"total", "dna", "rna", "both",
-    "steps": [(label, n_snps)] (one per active filter), "final", "genes"} (genes = unique mapped genes of the
-    passing SNPs, case-insensitive)."""
+    `positions` = {rsid: (chrom, pos, ...)} of local hg19 SNP positions, used only when criteria.exclude_mhc
+    (SNPs without a position are kept). Returns (filtered_snps_df, funnel, criteria_summary). funnel = {"total",
+    "dna", "rna", "both", "steps": [(label, n_snps)] (one per active filter), "final", "genes"} (genes = unique
+    mapped genes of the passing SNPs, case-insensitive); with exclude_mhc also "mhc_excluded" (SNPs removed)
+    and "mhc_unmapped" (passing SNPs without a local hg19 position, kept unchecked)."""
     c = criteria if criteria is not None else Criteria(**kwargs)
     df = locus_df if locus_df is not None else pd.DataFrame(columns=LOCUS_COLUMNS)
     funnel = {"total": len(df), "dna": int(df["in_dna"].sum()) if len(df) else 0,
@@ -242,8 +304,13 @@ def filter_candidates(locus_df, criteria=None, **kwargs):
         nonlocal df
         df = df[mask.astype(bool)] if len(df) else df
         funnel["steps"].append((label, len(df)))
-        summary.append(text)
+        if text:
+            summary.append(text)
 
+    if c.exclude_mhc:
+        keep = mhc_mask(df, positions)
+        funnel["mhc_excluded"] = int((~keep).sum()) if len(df) else 0
+        step(f"Non-MHC (−{funnel['mhc_excluded']:,} in chr6:25–34 Mb)", None, keep)
     if c.min_traits > 1:
         step(f"≥ {c.min_traits} traits", f"Minimum traits >= {c.min_traits}", df["trait_count"] >= c.min_traits)
     if c.required_traits:
@@ -257,6 +324,9 @@ def filter_candidates(locus_df, criteria=None, **kwargs):
         step(f"Search “{c.gene_query}”", f"Search: {c.gene_query}", pd.Series(mask, index=df.index, dtype=bool))
     funnel["final"] = len(df)
     funnel["genes"] = unique_gene_count(df)
+    if c.exclude_mhc:
+        funnel["mhc_unmapped"] = sum(mhc_status(r, positions) == MHC_UNMAPPED for r in df["rsid"]) if len(df) else 0
+        summary.append(MHC_LABEL)                      # appended last in the human-readable summary
     return sort_candidates(df), funnel, " | ".join(summary) if summary else "All loaded SNPs (no filters active)"
 
 
