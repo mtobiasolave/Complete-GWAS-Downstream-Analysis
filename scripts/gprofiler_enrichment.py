@@ -401,6 +401,31 @@ def _empty_figure(message):
     return fig
 
 
+X_PAD = 1.15             # headroom above the largest x value (room for the largest marker)
+NEG_LOG10_MIN_UPPER = 2.0
+GENE_RATIO_MIN_UPPER = 0.01
+GENE_RATIO_MAX = 1.0     # gene ratio is a fraction (overlap / query genes), never above 1
+
+
+def dotplot_x_range(values, x="neg_log10_p", alpha=DEFAULT_THRESHOLD):
+    """Explicit [0, upper] x range, so Plotly never autoranges into negative values (1 term, tied values).
+    neg_log10_p: upper = max(max_x, -log10(alpha)) * X_PAD, at least NEG_LOG10_MIN_UPPER.
+    gene_ratio: upper = max_x * X_PAD, at least GENE_RATIO_MIN_UPPER, at most GENE_RATIO_MAX."""
+    vals = pd.to_numeric(pd.Series(values, dtype="float64"), errors="coerce").dropna()
+    max_x = max(float(vals.max()), 0.0) if len(vals) else 0.0
+    if x == "neg_log10_p":
+        line = -math.log10(alpha) if 0 < alpha < 1 else 0.0
+        return [0.0, max(max(max_x, line) * X_PAD, NEG_LOG10_MIN_UPPER)]
+    return [0.0, min(max(max_x * X_PAD, GENE_RATIO_MIN_UPPER), GENE_RATIO_MAX)]
+
+
+def dotplot_height(n_terms, n_sources):
+    """26 px per term; for few terms, at least enough plot area for the legend and the threshold label."""
+    legend_px = 30 + 22 * max(int(n_sources), 1)            # legend title + one row per source
+    floor = 70 + max(140, legend_px)                         # 70 = top + bottom margins (axis ticks and title)
+    return int(min(max(floor, 90 + 26 * int(n_terms)), 1200))
+
+
 def build_enrichment_dotplot(terms, x="neg_log10_p", top_n=20, alpha=DEFAULT_THRESHOLD):
     """Top `top_n` terms by significance (p_adj, then overlap), drawn with the largest x value at the top.
     x: 'neg_log10_p' (with a dotted line at -log10(alpha)) or 'gene_ratio'. Marker size = overlapping genes,
@@ -435,17 +460,21 @@ def build_enrichment_dotplot(terms, x="neg_log10_p", top_n=20, alpha=DEFAULT_THR
                         symbol=SOURCE_SYMBOLS.get(source, "circle"),
                         line=dict(width=1, color="rgba(255,255,255,0.6)")),
             customdata=hover, hovertemplate="%{customdata}<extra></extra>",
+            cliponaxis=False,   # a marker at gene ratio 1.0 (the range cap) is drawn whole
         ))
     if x == "neg_log10_p":
         fig.add_vline(x=-math.log10(alpha), line=dict(dash="dot", width=1, color="rgba(128,128,128,0.7)"),
                       annotation_text=f"p_adj = {alpha:g}", annotation_position="bottom right",
                       annotation_font_size=11, annotation_opacity=0.8)
     fig.update_layout(
-        height=int(min(max(320, 90 + 26 * len(top)), 1200)),
+        height=dotplot_height(len(top), len(fig.data)),
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
         margin=dict(l=10, r=10, t=30, b=40), showlegend=True,      # also with a single source
         legend=dict(title_text="Source", orientation="v"),
-        xaxis=dict(title=X_MODES[x], zeroline=False, gridcolor="rgba(128,128,128,0.2)", rangemode="tozero"),
+        xaxis=dict(title=X_MODES[x], zeroline=False, gridcolor="rgba(128,128,128,0.2)",
+                   range=dotplot_x_range(top[x], x, alpha), autorange=False,
+                   # Autoscale / double-click switch to autorange: keep it at >= 0 there too
+                   rangemode="tozero", minallowed=0, autorangeoptions=dict(minallowed=0)),
         yaxis=dict(tickmode="array", tickvals=top["term_id"].tolist(),
                    ticktext=term_labels(top["term_name"].tolist(), top["term_id"].tolist()), categoryorder="array",
                    categoryarray=top["term_id"].tolist(), gridcolor="rgba(128,128,128,0.12)", automargin=True),

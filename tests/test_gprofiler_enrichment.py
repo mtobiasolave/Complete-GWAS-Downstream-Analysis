@@ -418,6 +418,65 @@ class DotPlotTest(unittest.TestCase):
         only_go = self.terms[self.terms["source"] == "GO:BP"]
         self.assertTrue(ge.build_enrichment_dotplot(only_go).layout.showlegend)
 
+    def one_term(self, p=3.78e-5, ratio=0.02):
+        term = self.terms.iloc[[0]].copy()
+        term["source"], term["term_id"], term["p_value"] = "WP", "WP:WP4949", p
+        term["neg_log10_p"], term["gene_ratio"] = -math.log10(p), ratio
+        return term
+
+    def assert_tight_range(self, fig, max_x, cap=None, floor=None):
+        lo, hi = fig.layout.xaxis.range
+        self.assertEqual(lo, 0)
+        self.assertIs(fig.layout.xaxis.autorange, False)
+        # Autoscale / double-click fall back to autorange: it must stay non-negative as well
+        self.assertEqual(fig.layout.xaxis.rangemode, "tozero")
+        self.assertEqual((fig.layout.xaxis.minallowed, fig.layout.xaxis.autorangeoptions.minallowed), (0, 0))
+        self.assertGreaterEqual(hi, max_x)
+        if cap is not None:
+            self.assertLessEqual(hi, cap)
+        self.assertLessEqual(hi, max(max_x * ge.X_PAD, floor or 0) + 1e-9)
+        self.assertTrue(all(v >= 0 for t in fig.data for v in t.x))
+
+    def test_single_term_neg_log10_range(self):
+        fig = ge.build_enrichment_dotplot(self.one_term(), "neg_log10_p")
+        max_x = -math.log10(3.78e-5)                                   # 4.42
+        self.assert_tight_range(fig, max_x, floor=ge.NEG_LOG10_MIN_UPPER)
+        self.assertAlmostEqual(fig.layout.xaxis.range[1], max_x * ge.X_PAD)
+        self.assertLess(fig.layout.shapes[0].x0, fig.layout.xaxis.range[1])   # threshold line inside the range
+        # barely significant: the threshold line, not the point, sets the range; minimum upper bound 2.0
+        weak = ge.build_enrichment_dotplot(self.one_term(p=0.04), "neg_log10_p")
+        self.assertEqual(list(weak.layout.xaxis.range), [0, ge.NEG_LOG10_MIN_UPPER])
+        self.assertAlmostEqual(ge.dotplot_x_range([3.0], "neg_log10_p", 1e-4)[1], 4 * ge.X_PAD)
+
+    def test_single_term_gene_ratio_range(self):
+        fig = ge.build_enrichment_dotplot(self.one_term(ratio=0.02), "gene_ratio")
+        self.assert_tight_range(fig, 0.02, cap=1.0, floor=ge.GENE_RATIO_MIN_UPPER)
+        self.assertAlmostEqual(fig.layout.xaxis.range[1], 0.02 * ge.X_PAD)
+        full = ge.build_enrichment_dotplot(self.one_term(ratio=1.0), "gene_ratio")
+        self.assertEqual(list(full.layout.xaxis.range), [0, 1.0])                   # capped at the scale maximum
+        self.assertTrue(all(t.cliponaxis is False for t in full.data))       # edge marker drawn whole
+        self.assertEqual(ge.dotplot_x_range([0.001], "gene_ratio"), [0, ge.GENE_RATIO_MIN_UPPER])
+
+    def test_tied_x_values_never_negative(self):
+        tied = self.terms.copy()
+        tied["p_value"], tied["neg_log10_p"], tied["gene_ratio"] = 1e-3, 3.0, 0.4
+        for mode, max_x, cap in (("neg_log10_p", 3.0, None), ("gene_ratio", 0.4, 1.0)):
+            with self.subTest(mode=mode):
+                fig = ge.build_enrichment_dotplot(tied, mode)
+                self.assert_tight_range(fig, max_x, cap=cap)
+                self.assertAlmostEqual(fig.layout.xaxis.range[1], max_x * ge.X_PAD)
+        self.assertEqual(ge.dotplot_x_range([], "neg_log10_p"), [0, ge.NEG_LOG10_MIN_UPPER])
+
+    def test_compact_height_for_few_terms(self):
+        one = ge.build_enrichment_dotplot(self.one_term()).layout.height
+        five = ge.build_enrichment_dotplot(self.terms).layout.height
+        self.assertLess(one, 320)                                            # old fixed minimum
+        self.assertGreaterEqual(one, 70 + 30 + 22)                           # legend (1 source) still fits
+        self.assertLessEqual(one, five)
+        self.assertGreaterEqual(ge.dotplot_height(1, 6), 70 + 30 + 22 * 6)   # 6-source legend fits
+        self.assertEqual(ge.dotplot_height(40, 1), 90 + 26 * 40)
+        self.assertEqual(ge.dotplot_height(100, 1), 1200)
+
     def test_many_genes_truncated_in_hover(self):
         self.assertIn("(+10 more)", ge._genes_hover([f"G{i}" for i in range(50)]))
 
