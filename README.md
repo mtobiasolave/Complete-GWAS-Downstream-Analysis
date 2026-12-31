@@ -70,19 +70,19 @@ A **4-stage roadmap** at the top shows each stage's status (Ready / Partial / No
 
 | Stage | Tabs |
 |---|---|
-| 1 · Select Sumstats | 🚀 Pipeline |
-| 2 · DNA / RNA Methylation | 🧬 DNA Methylation · 🔬 RNA Methylation · 🔗 Multi-Omics Overlap · 🎯 Candidate Explorer |
-| 3 · Munge Sumstats | 🧹 Munge Sumstats |
-| 4 · Heritability & Genetic Correlations | 🌱 Heritability (h²) · 📊 Genetic Correlations (r<sub>g</sub>) |
+| 1 · Select Sumstats | Pipeline |
+| 2 · DNA / RNA Methylation | DNA Methylation · RNA Methylation · Multi-Omics Overlap · Candidate Explorer |
+| 3 · Munge Sumstats | Munge Sumstats |
+| 4 · Heritability & Genetic Correlations | Heritability (h²) · Genetic Correlations (r<sub>g</sub>) |
 
 The **Last run** strip under the tab bar shows the latest run's status, target, engine and progress. **View log** (collapsed by default) shows the live log, and **⛔ Cancel run** stops an active run. The page refreshes the result tables when a run finishes.
 
-- **🚀 Pipeline**
+- **Pipeline**
   - Select traits (every GWAS file found in `data/raw_data/`) and preview the first 10 rows of any raw GWAS file.
   - Choose the target: Both (DNA + RNA), DNA only or RNA only.
   - Choose the execution engine: Local, or HPC (Slurm). HPC is preselected when `sbatch` is available.
   - Press **Run pipeline**. Runs continue in the background, also after closing the browser.
-- **🧬 DNA Methylation, 🔬 RNA Methylation and 🔗 Multi-Omics Overlap** (Multi-Omics lists the SNPs significant in both tracks)
+- **DNA Methylation, RNA Methylation and Multi-Omics Overlap** (Multi-Omics lists the SNPs significant in both tracks)
   - Filter the pleiotropy table by traits counted and a minimum number of shared traits, search by rsID, gene or CpG, and export the filtered table (TSV).
   - **Cross-trait overlap (UpSet)**, built from the filtered table:
     - Each SNP or gene is counted once, in the exact combination of selected traits where it is present, with per-trait totals.
@@ -98,23 +98,18 @@ The **Last run** strip under the tab bar shows the latest run's status, target, 
     - Shows a concordance banner (Risk vs. Protective), a comparison table and a forest plot.
     - Statistics are read from the raw GWAS files (read-only; each file is read once and cached in `results/.cache/snp_effects/`).
   - **RNA gene annotation source** (RNA tab): UCSC Genome Browser (hg19 / GENCODE v19, default) or Ensembl REST API (GRCh37). Applies to the next RNA run; the tab shows which source annotated the current table.
-- **🎯 Candidate Explorer** (Step 2): picks candidate SNPs and genes from the DNA and RNA pleiotropy tables with explicit inclusion criteria. There are no weights or scores.
-  - One row per rsID across both tracks: layers (DNA + RNA / DNA only / RNA only), trait counts over the counted traits, Tag SNP, TSS ≤ 5 kb gene, GTEx brain eQTL gene, TSS = eQTL concordance, RNA gene.
-  - Criteria: omics layer, minimum traits, must-include traits, the DNA / RNA evidence checkboxes and an rsID / gene search. Presets: *Strict Multi-Omics*, *Concordant DNA Regulatory*, *Reset all filters*. Criteria for a track that has not been run are disabled.
-  - A filter funnel shows how each criterion narrows the pool (SNPs and unique genes).
-  - Outputs: *Candidate SNPs* and *Derived Candidate Genes* tables (✓ / — evidence columns), with TSV downloads and a plain gene list (.txt, one gene per line) for enrichment tools.
-  - *Genes from* sets which genes of the passing SNPs become candidate genes:
-    - **Auto** (default): evidence-matched genes whenever a TSS, eQTL, concordance or RNA-gene filter is on, otherwise all genes.
-    - **All genes of the passing SNPs**.
-    - **Only genes carrying the required evidence**: e.g. with *TSS + Brain eQTL concordant* ticked, only the concordant gene of each SNP, not its other eQTL / TSS genes. This keeps bystander genes out of enrichment inputs (Strict Multi-Omics: 25 instead of 157 genes on the current results).
-    - The funnel counts all mapped genes; the active set, tables, downloads and Sankey use the chosen scope.
+- **Candidate Explorer** (Step 2): narrows the SNPs of the DNA and RNA pleiotropy tables to a candidate set with three transparent filters. There are no weights or scores.
+  - Filters (one compact box): **Minimum traits** (slider), **Must include trait(s)** (every listed trait must be present) and **Search rsID / Gene** (case-insensitive part of an rsID or mapped gene). Trait counts use every trait of the loaded tables.
+  - A filter funnel below the box shows each active filter, e.g. `7,368 SNPs loaded (DNA 4,813 · RNA 2,624; 69 in both) → ≥ 2 traits: 2,166 → Final: 2,166 SNPs (1,115 unique genes)`, plus the criteria summary.
+  - *Candidate SNPs* table: one row per rsID with informational evidence columns (Layers = DNA + RNA / DNA only / RNA only, trait counts, Tag SNP, TSS ≤ 5 kb, Brain eQTL, TSS = eQTL, RNA Gene, gene(s), trait list) and a TSV download. Genes are cleaned (`NA` / `intergenic` dropped) and deduplicated case-insensitively (e.g. C2ORF15 / C2orf15 → C2orf15).
+  - *Derived Candidate Genes* table: every mapped gene of the passing SNPs with supporting SNPs, trait count and evidence flags; TSV download and a plain gene list (.txt, one gene per line) for enrichment tools.
   - A live Sankey diagram shows the flow: *Detailed* (traits → SNPs → genes, top N SNPs) or *Compact* (traits → evidence layer → genes, top N genes).
-  - The current selection (SNPs, genes, and a criteria summary that includes the gene scope) is kept in the session for upcoming downstream (enrichment) features.
-- **🧹 Munge Sumstats**
+  - The current selection (SNPs, genes, criteria summary and both tables) is kept in the session for upcoming downstream (enrichment) features.
+- **Munge Sumstats**
   - Select traits to munge (or tick *Include already munged traits*), check the reference alleles file and each trait's sample size (manual N > N column override > detected N column; the resolved LDSC flags are shown), then press **Run Munging**.
   - Each trait shows Queued / Running / Done with a live log.
   - The inventory lists `results/munged/` with size, date, SNPs with Z, mean χ² and λGC, plus file previews.
-- **🌱 Heritability (h²)**
+- **Heritability (h²)**
   - Select munged traits (*Select all* for a batch). For case-control traits switch on **Liability scale** and enter the population and sample prevalence (see [liability scale](#heritability-h2-liability-scale)).
   - **⚙️ Advanced options** sets the intercept: *Free* (LDSC default), *Constrained to 1* or a *Fixed value*.
   - Traits already computed with the same settings are reused (tick *Re-run* to force).
@@ -127,7 +122,7 @@ The **Last run** strip under the tab bar shows the latest run's status, target, 
     - An **LDSC diagnostic checklist**: mean χ² ≥ 1.02, intercept ≈ 1 (or lower if GC-corrected), ratio ≈ 0 (10–20% is not uncommon), ≥ 200,000 regression SNPs, 0 ≤ h² ≤ 1. These benchmarks are quoted from the LDSC wiki, which defines no minimum h² Z-score.
     - The raw LDSC log.
   - Results computed with settings other than the selected ones are flagged.
-- **📊 Genetic Correlations (r<sub>g</sub>)**
+- **Genetic Correlations (r<sub>g</sub>)**
   - Check the munged-sumstats QC table, choose **All-vs-All Matrix** (N ≥ 2 traits, N(N−1)/2 pairs), **Target vs. Panel** (one target, K panel traits) or **Network Graph** (same trait selection as the matrix), then press **Run Genetic Correlation**.
   - Already computed pairs are reused (tick *Re-run* to recompute), and a status panel shows per-pair progress and a live LDSC log.
   - Results show a **lower-triangular r<sub>g</sub> heatmap** (each pair once; pairs that are NA or not yet computed keep a tooltip) or a forest plot with 95% CI, plus a table with BH FDR across the pairs on screen (`*` = FDR < 5%) and TSV export.
@@ -214,7 +209,7 @@ All paths are relative to the repository root, so the folder can move between a 
 │   ├── rg_matrix.py               # Lower-triangular rg matrix (dashboard)
 │   ├── upset_plot.py              # Cross-trait UpSet plot (dashboard)
 │   ├── chr_pleiotropy_track.py    # hg19 chromosome pleiotropy track (dashboard)
-│   ├── candidate_explorer.py      # Candidate Explorer: criteria filter, funnel, genes, Sankey (dashboard)
+│   ├── candidate_explorer.py      # Candidate Explorer: 3-input filter, funnel, genes, Sankey (dashboard)
 │   ├── rg_network.py              # Interactive rg network graph (dashboard)
 │   ├── run_pipeline.py            # Launcher used by the dashboard and run_pipeline.sbatch
 │   ├── run_pipeline.sbatch        # Slurm controller job

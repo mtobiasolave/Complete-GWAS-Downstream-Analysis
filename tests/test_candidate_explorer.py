@@ -113,77 +113,81 @@ class FilterTest(unittest.TestCase):
         self.df = table()
 
     def run_filter(self, **kw):
-        out, steps, summary = ce.filter_candidates(self.df, **kw)
-        return sorted(out["rsid"]), steps, summary
+        out, funnel, summary = ce.filter_candidates(self.df, **kw)
+        return sorted(out["rsid"]), funnel, summary
 
-    def test_no_criteria(self):
-        snps, steps, summary = self.run_filter()
+    def test_no_filters(self):
+        snps, funnel, summary = self.run_filter()
         self.assertEqual(len(snps), 7)
-        self.assertEqual(steps, [("All SNPs", 7, 10)])
-        self.assertEqual(summary, "All SNPs (no criteria)")
+        self.assertEqual(funnel, {"total": 7, "dna": 5, "rna": 4, "both": 2, "steps": [], "final": 7, "genes": 10})
+        self.assertEqual(summary, "All loaded SNPs (no filters active)")
+        self.assertEqual(ce.format_funnel(funnel), "7 SNPs loaded (DNA 5 · RNA 4; 2 in both) → Final: 7 SNPs (10 unique genes)")
 
-    def test_individual_criteria(self):
+    def test_individual_filters(self):
         cases = {
-            "layer_mode": ({"layer_mode": "both"}, ["rs1", "rs4"]),
-            "dna_only": ({"layer_mode": "dna_only"}, ["rs2", "rs3", "rs5"]),
-            "rna_only": ({"layer_mode": "rna_only"}, ["rs6", "rs7"]),
-            "min_traits": ({"min_traits": 3}, ["rs1", "rs7"]),
-            "required": ({"required_traits": ["A", "D"]}, ["rs1", "rs7"]),
-            "tag": ({"require_tag_snp": True}, ["rs1", "rs3"]),
-            "tss": ({"require_tss_gene": True}, ["rs1", "rs2", "rs4"]),
-            "eqtl": ({"require_eqtl_gene": True}, ["rs1", "rs4", "rs5"]),
-            "concordant": ({"require_tss_eqtl_concordant": True}, ["rs1", "rs4"]),
-            "rna_gene": ({"require_rna_gene": True}, ["rs1", "rs4", "rs6"]),
+            "min_traits_2": ({"min_traits": 2}, ["rs1", "rs2", "rs4", "rs6", "rs7"]),
+            "min_traits_3": ({"min_traits": 3}, ["rs1", "rs7"]),
+            "required_one": ({"required_traits": ["B"]}, ["rs1", "rs2", "rs4", "rs6", "rs7"]),
+            "required_two": ({"required_traits": ["A", "D"]}, ["rs1", "rs7"]),
             "query_gene": ({"gene_query": "ncam"}, ["rs6"]),
             "query_rsid": ({"gene_query": "RS7"}, ["rs7"]),
-            "query_case_merged": ({"gene_query": "c2orf"}, ["rs4"]),
+            "query_case_merged": ({"gene_query": "c2orf"}, ["rs4"]),       # C2ORF15 / C2orf15 merged
+            "query_rna_gene": ({"gene_query": "ccdc"}, ["rs4"]),
+            "query_padded": ({"gene_query": "  gnl3 "}, ["rs1"]),
         }
         for name, (kw, expected) in cases.items():
             with self.subTest(name):
-                snps, steps, _ = self.run_filter(**kw)
+                snps, funnel, _ = self.run_filter(**kw)
                 self.assertEqual(snps, expected)
-                self.assertEqual(len(steps), 2)
-                self.assertEqual(steps[-1][1], len(expected))
+                self.assertEqual(len(funnel["steps"]), 1)
+                self.assertEqual(funnel["steps"][0][1], len(expected))
+                self.assertEqual(funnel["final"], len(expected))
 
-    def test_combined_funnel(self):
-        out, steps, summary = ce.filter_candidates(
-            self.df, layer_mode="both", min_traits=3, require_tss_eqtl_concordant=True, require_tag_snp=True)
+    def test_combined_filters(self):
+        out, funnel, summary = ce.filter_candidates(self.df, min_traits=2, required_traits=["B"], gene_query="gnl")
         self.assertEqual(out["rsid"].tolist(), ["rs1"])
-        self.assertEqual([s[0] for s in steps], ["All SNPs", ce.LAYER_BOTH, "≥ 3 traits", "Tag SNP",
-                                                 "TSS + eQTL concordant"])
-        self.assertEqual([s[1] for s in steps], [7, 2, 1, 1, 1])
-        self.assertEqual(steps[-1][2], 3)          # GNL3, ITIH4, PBRM1
-        counts = [s[1] for s in steps]
+        self.assertEqual(funnel["steps"], [("≥ 2 traits", 5), ("Must include B", 5), ("Search “gnl”", 1)])
+        self.assertEqual((funnel["final"], funnel["genes"]), (1, 3))          # GNL3, ITIH4, PBRM1
+        self.assertEqual(summary, "Minimum traits >= 2 | Must include trait(s): B | Search: gnl")
+        self.assertEqual(ce.format_funnel(funnel), "7 SNPs loaded (DNA 5 · RNA 4; 2 in both) → ≥ 2 traits: 5 → "
+                                                   "Must include B: 5 → Search “gnl”: 1 → Final: 1 SNP (3 unique genes)")
+        self.assertEqual(ce.format_funnel({}), "")
+
+    def test_funnel_matches_pandas(self):
+        df = self.df
+        g = df[df["trait_count"] >= 2]
+        g2 = g[g["traits"].map(lambda ts: "A" in ts)]
+        genes = {x.casefold() for gs in g2["genes"] for x in gs}
+        out, funnel, _ = ce.filter_candidates(df, ce.Criteria(min_traits=2, required_traits=("A",)))
+        self.assertEqual((funnel["total"], funnel["dna"], funnel["rna"], funnel["both"]),
+                         (len(df), int(df["in_dna"].sum()), int(df["in_rna"].sum()),
+                          int((df["in_dna"] & df["in_rna"]).sum())))
+        self.assertEqual([n for _, n in funnel["steps"]], [len(g), len(g2)])
+        self.assertEqual(sorted(out["rsid"]), sorted(g2["rsid"]))
+        self.assertEqual(funnel["genes"], len(genes))
+        self.assertEqual((len(g), len(g2), len(genes)), (5, 3, 4))           # rs1, rs2, rs7 -> 4 genes
+
+    def test_funnel_monotonic(self):
+        _, funnel, _ = ce.filter_candidates(self.df, min_traits=2, required_traits=["B"], gene_query="tsga")
+        counts = [funnel["total"]] + [n for _, n in funnel["steps"]]
         self.assertEqual(counts, sorted(counts, reverse=True))
-        self.assertEqual(summary, "Layers: DNA + RNA | Traits >= 3 | Direct Tag SNP | TSS + Brain eQTL concordant")
-        self.assertEqual(ce.format_funnel(steps),
-                         "7 SNPs → 2 DNA + RNA → 1 ≥ 3 traits → 1 Tag SNP → 1 TSS + eQTL concordant (3 unique mapped genes)")
-
-    def test_format_funnel_singular(self):
-        self.assertEqual(ce.format_funnel([("All SNPs", 3, 2), ("RNA gene", 1, 1)]), "3 SNPs → 1 RNA gene (1 unique mapped gene)")
-        self.assertEqual(ce.format_funnel([]), "")
-
-    def test_funnel_monotonic_everything_on(self):
-        _, steps, _ = ce.filter_candidates(
-            self.df, layer_mode="any", min_traits=2, required_traits=["B"], require_tag_snp=False,
-            require_tss_gene=True, require_eqtl_gene=True, require_tss_eqtl_concordant=True,
-            require_rna_gene=True, gene_query="tsga")
-        snps = [s[1] for s in steps]
-        genes = [s[2] for s in steps]
-        self.assertEqual(snps, sorted(snps, reverse=True))
-        self.assertEqual(genes, sorted(genes, reverse=True))
-        self.assertEqual(snps[-1], 1)              # rs4 (TSGA10)
+        self.assertEqual(funnel["final"], 1)                                   # rs4 (TSGA10)
 
     def test_sorted_output_and_errors(self):
         out, _, _ = ce.filter_candidates(self.df, min_traits=2)
         self.assertEqual(out["rsid"].tolist(), ["rs1", "rs7", "rs4", "rs2", "rs6"])
-        with self.assertRaises(ValueError):
-            ce.filter_candidates(self.df, layer_mode="all")
+        self.assertEqual(list(out.columns), ce.LOCUS_COLUMNS)
         with self.assertRaises(ValueError):
             ce.filter_candidates(self.df, min_traits=0)
-        empty, steps, _ = ce.filter_candidates(table(traits=[]), min_traits=2, require_rna_gene=True)
+        with self.assertRaises(TypeError):                                     # removed layer / evidence filters
+            ce.filter_candidates(self.df, layer_mode="any")
+        with self.assertRaises(TypeError):
+            ce.filter_candidates(self.df, require_tss_eqtl_concordant=True)
+        empty, funnel, _ = ce.filter_candidates(table(traits=[]), min_traits=2, gene_query="x")
         self.assertTrue(empty.empty)
-        self.assertEqual([s[1] for s in steps], [0, 0, 0])
+        self.assertEqual((funnel["total"], funnel["final"], funnel["genes"]), (0, 0, 0))
+        self.assertEqual([n for _, n in funnel["steps"]], [0, 0])
+        self.assertEqual(ce.filter_candidates(None)[1]["total"], 0)
 
 
 class GeneTest(unittest.TestCase):
@@ -206,6 +210,7 @@ class GeneTest(unittest.TestCase):
         self.assertNotIn("C2ORF15", genes.index)
         self.assertEqual(genes.loc["NCAM1", "layers"], ce.LAYER_RNA)
         self.assertEqual(genes.loc["CTNND1", "layers"], ce.LAYER_DNA)
+        self.assertEqual(len(genes), 9)        # all mapped genes of rs1 (3), rs2 (1), rs4 (4), rs6 (1); rs7 unmapped
         # sort: trait_count desc, SNP count desc, name
         self.assertEqual(result.genes["gene"].tolist()[:3], ["GNL3", "ITIH4", "PBRM1"])
 
@@ -217,47 +222,13 @@ class GeneTest(unittest.TestCase):
         self.assertEqual((genes.iloc[0]["passing_snps_count"], genes.iloc[0]["trait_count"]), (2, 3))
         self.assertEqual(genes.iloc[0]["supporting_snps"], ["rsA", "rsB"])
 
-    def test_evidence_scope(self):
-        crit = ce.Criteria(require_tss_eqtl_concordant=True)
-        snps, _, _ = ce.filter_candidates(table(), crit)
-        everything = ce.derive_candidate_genes(snps, "all", crit).genes["gene"].tolist()
-        scoped = ce.derive_candidate_genes(snps, "evidence", crit).genes["gene"].tolist()
-        self.assertEqual(sorted(everything, key=str.casefold),
-                         ["C2orf15", "CCDC157", "GNL3", "ITIH4", "LIPT1", "PBRM1", "TSGA10"])
-        self.assertEqual(sorted(scoped, key=str.casefold), ["C2orf15", "GNL3"])
-        rna_crit = ce.Criteria(require_rna_gene=True, require_tss_gene=True)
-        snps, _, _ = ce.filter_candidates(table(), rna_crit)
-        self.assertEqual(ce.derive_candidate_genes(snps, "evidence", rna_crit).genes["gene"].tolist(), ["GNL3", "TSGA10"])
-        with self.assertRaises(ValueError):
-            ce.derive_candidate_genes(snps, "some")
-
-    def test_auto_scope(self):
-        concordant = ce.Criteria(require_tss_eqtl_concordant=True)
-        plain = ce.Criteria(min_traits=2, require_tag_snp=True)       # no gene-evidence criterion
-        self.assertTrue(concordant.gene_evidence_active)
-        self.assertFalse(plain.gene_evidence_active)
-        self.assertEqual(ce.resolve_gene_scope("auto", concordant), "evidence")
-        self.assertEqual(ce.resolve_gene_scope("auto", plain), "all")
-        self.assertEqual(ce.resolve_gene_scope("auto", None), "all")
-        self.assertEqual(ce.resolve_gene_scope("all", concordant), "all")
-        with self.assertRaises(ValueError):
-            ce.resolve_gene_scope("most", plain)
-        snps, _, _ = ce.filter_candidates(table(), concordant)
-        self.assertEqual(ce.derive_candidate_genes(snps, "auto", concordant).genes["gene"].tolist(),
-                         ce.derive_candidate_genes(snps, "evidence", concordant).genes["gene"].tolist())
-        snps, _, _ = ce.filter_candidates(table(), plain)
-        self.assertEqual(ce.derive_candidate_genes(snps, "auto", plain).genes["gene"].tolist(),
-                         ce.derive_candidate_genes(snps, "all", plain).genes["gene"].tolist())
-
-    def test_selection_summary_includes_scope(self):
-        crit = ce.Criteria(layer_mode="both", min_traits=2, require_tss_eqtl_concordant=True)
-        _, _, summary = ce.filter_candidates(table(), crit)
-        self.assertEqual(ce.selection_summary(summary, "auto", crit),
-                         "Layers: DNA + RNA | Traits >= 2 | TSS + Brain eQTL concordant | Genes: evidence-matched (auto)")
-        self.assertEqual(ce.selection_summary("All SNPs (no criteria)", "auto", ce.Criteria()),
-                         "All SNPs (no criteria) | Genes: all of the passing SNPs (auto)")
-        self.assertEqual(ce.selection_summary(summary, "all", crit), summary + " | Genes: all of the passing SNPs")
-        self.assertEqual(ce.selection_summary(summary, "evidence", crit), summary + " | Genes: evidence-matched")
+    def test_tag_snp_lookup(self):
+        """Tag SNP = rsID listed as TAG_SNP in the DNA ASM mapping table (passed in as a set)."""
+        self.assertEqual(sorted(table().query("is_tag_snp")["rsid"]), ["rs1", "rs3"])   # rs6 is RNA only
+        no_tags = ce.build_candidate_locus_table(DNA, RNA, None, set())
+        self.assertFalse(no_tags["is_tag_snp"].any())
+        genes = ce.derive_candidate_genes(no_tags).genes
+        self.assertFalse(genes["has_tag_snp"].any())
 
     def test_empty(self):
         result = ce.derive_candidate_genes(table(traits=[]))
@@ -270,6 +241,10 @@ class GeneTest(unittest.TestCase):
 
 def sankey(fig):
     return next(t for t in fig.data if t.type == "sankey")
+
+
+def gene_nodes(s):
+    return sorted(l for l, c in zip(s.node.label, s.node.color) if c == ce.COLORS["gene"])
 
 
 class SankeyTest(unittest.TestCase):
@@ -288,25 +263,35 @@ class SankeyTest(unittest.TestCase):
         return s
 
     def test_detailed(self):
-        snps = table()
-        fig = ce.build_candidate_sankey_figure(snps, "detailed")
-        s = self.check_valid(fig)
-        labels = list(s.node.label)
-        for name in ("A", "D", "rs1", "rs7", "GNL3", "C2orf15", "NCAM1"):
-            self.assertIn(name, labels)
-        rs1 = labels.index("rs1")
-        self.assertEqual(s.node.color[rs1], ce.COLORS[ce.SNP_MULTI])
-        self.assertEqual(s.node.color[labels.index("rs3")], ce.COLORS[ce.SNP_TAG])
-        self.assertEqual(s.node.color[labels.index("rs2")], ce.COLORS[ce.SNP_PROXY])
-        self.assertEqual(s.node.color[labels.index("rs6")], ce.COLORS[ce.SNP_RNA])
-        # rs1 has 4 trait links in and 3 gene links out
-        self.assertEqual(sum(1 for t in s.link.target if t == rs1), 4)
-        self.assertEqual(sum(1 for src in s.link.source if src == rs1), 3)
-        hover = " ".join(s.link.customdata)
-        self.assertIn("rs1 → GNL3<br>DNA TSS + eQTL Concordant + RNA m6A", hover)
-        self.assertIn("rs4 → TSGA10<br>DNA TSS ≤ 5 kb + RNA m6A", hover)
-        self.assertEqual(fig.layout.meta["note"], "")
-        self.assertEqual((fig.layout.meta["shown_snps"], fig.layout.meta["total_snps"]), (7, 7))
+        for snps in (table(), ce.filter_candidates(table())[0]):
+            fig = ce.build_candidate_sankey_figure(snps, "detailed")
+            s = self.check_valid(fig)
+            labels = list(s.node.label)
+            for name in ("A", "D", "rs1", "rs7", "GNL3", "C2orf15", "NCAM1"):
+                self.assertIn(name, labels)
+            rs1 = labels.index("rs1")
+            self.assertEqual(s.node.color[rs1], ce.COLORS[ce.SNP_MULTI])
+            self.assertEqual(s.node.color[labels.index("rs3")], ce.COLORS[ce.SNP_TAG])
+            self.assertEqual(s.node.color[labels.index("rs2")], ce.COLORS[ce.SNP_PROXY])
+            self.assertEqual(s.node.color[labels.index("rs6")], ce.COLORS[ce.SNP_RNA])
+            # rs1 has 4 trait links in and 3 gene links out
+            self.assertEqual(sum(1 for t in s.link.target if t == rs1), 4)
+            self.assertEqual(sum(1 for src in s.link.source if src == rs1), 3)
+            hover = " ".join(s.link.customdata)
+            self.assertIn("rs1 → GNL3<br>DNA TSS + eQTL Concordant + RNA m6A", hover)
+            self.assertIn("rs4 → TSGA10<br>DNA TSS ≤ 5 kb + RNA m6A", hover)
+            self.assertEqual(fig.layout.meta["note"], "")
+            self.assertEqual((fig.layout.meta["shown_snps"], fig.layout.meta["total_snps"]), (7, 7))
+            self.assertEqual(fig.layout.meta["total_genes"], 10)
+
+    def test_filtered(self):
+        snps, _, _ = ce.filter_candidates(table(), min_traits=3)              # rs1, rs7
+        for mode in ("detailed", "compact"):
+            with self.subTest(mode):
+                fig = ce.build_candidate_sankey_figure(snps, mode)
+                s = self.check_valid(fig)
+                self.assertEqual(gene_nodes(s), ["GNL3", "ITIH4", "PBRM1"])
+                self.assertEqual((fig.layout.meta["total_snps"], fig.layout.meta["total_genes"]), (2, 3))
 
     def test_detailed_truncation(self):
         fig = ce.build_candidate_sankey_figure(table(), "detailed", max_snps=2)
@@ -335,22 +320,14 @@ class SankeyTest(unittest.TestCase):
     def test_compact_truncation(self):
         fig = ce.build_candidate_sankey_figure(table(), "compact", max_genes=2)
         s = self.check_valid(fig)
-        gene_nodes = [l for l, c in zip(s.node.label, s.node.color) if c == ce.COLORS["gene"]]
-        self.assertEqual(len(gene_nodes), 2)
+        self.assertEqual(len(gene_nodes(s)), 2)
         self.assertEqual(fig.layout.meta["note"], "Showing top 2 of 10 candidate genes")
-
-    def test_evidence_scope_sankey(self):
-        crit = ce.Criteria(require_tss_eqtl_concordant=True)
-        snps, _, _ = ce.filter_candidates(table(), crit)
-        s = self.check_valid(ce.build_candidate_sankey_figure(snps, "detailed", gene_scope="evidence", criteria=crit))
-        genes = [l for l, c in zip(s.node.label, s.node.color) if c == ce.COLORS["gene"]]
-        self.assertEqual(sorted(genes), ["C2orf15", "GNL3"])
 
     def test_no_genes_and_empty(self):
         only_unmapped, _, _ = ce.filter_candidates(table(), gene_query="rs7")
         for mode in ("detailed", "compact"):
             s = self.check_valid(ce.build_candidate_sankey_figure(only_unmapped, mode))
-            self.assertFalse(any(c == ce.COLORS["gene"] for c in s.node.color))
+            self.assertEqual(gene_nodes(s), [])
             empty = ce.build_candidate_sankey_figure(table(traits=[]), mode)
             self.assertEqual(len(empty.data), 0)
             self.assertEqual([a.name for a in empty.layout.annotations], ["empty"])

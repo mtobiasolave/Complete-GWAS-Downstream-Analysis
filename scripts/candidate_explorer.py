@@ -1,8 +1,10 @@
 """Candidate Explorer (Step 2): weight-free, criteria-driven SNP and gene selection.
 
-Builds one row per rsID from the already-loaded DNA ASM and RNA m6A pleiotropy tables, filters it with
-explicit inclusion rules (no scores or weights), reports a filter funnel, derives the candidate genes and
-draws a Plotly Sankey diagram (Traits -> SNPs -> Genes, or Traits -> Evidence layer -> Genes).
+Builds one row per rsID from the already-loaded DNA ASM and RNA m6A pleiotropy tables (with informational
+evidence attributes: layers, tag SNP, TSS / eQTL / concordant genes, RNA genes), filters it with three
+transparent inputs (minimum traits, must-include traits, rsID / gene search; no scores or weights), reports a
+filter funnel, derives the candidate genes and draws a Plotly Sankey diagram (Traits -> SNPs -> Genes, or
+Traits -> Evidence layer -> Genes).
 
 Local data only; no network code. Inputs (columns of results/dna/pleiotropy_dna.tsv and
 results/rna/pleiotropy_rna.tsv):
@@ -19,7 +21,6 @@ import plotly.graph_objects as go
 
 LAYER_BOTH, LAYER_DNA, LAYER_RNA = "DNA + RNA", "DNA only", "RNA only"
 LAYER_ORDER = {LAYER_BOTH: 0, LAYER_DNA: 1, LAYER_RNA: 2}
-LAYER_MODES = {"any": None, "both": LAYER_BOTH, "dna_only": LAYER_DNA, "rna_only": LAYER_RNA}
 
 EV_CONCORDANT = "DNA TSS + eQTL Concordant"
 EV_EQTL = "DNA Brain eQTL"
@@ -201,35 +202,23 @@ def sort_candidates(df):
 
 
 # ---------------------------------------------------------------------------
-# 2. Criteria filter + funnel
+# 2. Filter (three global inputs) + funnel
 # ---------------------------------------------------------------------------
 
 @dataclass
 class Criteria:
-    layer_mode: str = "any"
+    """The three filter inputs: minimum number of counted traits, traits that must all be present, and a
+    case-insensitive substring of the rsID or of any mapped gene."""
     min_traits: int = 1
     required_traits: tuple = ()
-    require_tag_snp: bool = False
-    require_tss_gene: bool = False
-    require_eqtl_gene: bool = False
-    require_tss_eqtl_concordant: bool = False
-    require_rna_gene: bool = False
     gene_query: str = ""
 
     def __post_init__(self):
-        if self.layer_mode not in LAYER_MODES:
-            raise ValueError(f"layer_mode must be one of {list(LAYER_MODES)}, got {self.layer_mode!r}")
         if int(self.min_traits) < 1:
             raise ValueError("min_traits must be >= 1")
         self.min_traits = int(self.min_traits)
         self.required_traits = tuple(sorted(set(self.required_traits or ())))
         self.gene_query = (self.gene_query or "").strip()
-
-    @property
-    def gene_evidence_active(self):
-        """True when a gene-level evidence criterion is on (TSS, eQTL, concordant, RNA gene)."""
-        return (self.require_tss_gene or self.require_eqtl_gene or self.require_tss_eqtl_concordant
-                or self.require_rna_gene)
 
 
 def unique_gene_count(df):
@@ -237,118 +226,55 @@ def unique_gene_count(df):
 
 
 def filter_candidates(locus_df, criteria=None, **kwargs):
-    """Apply the active criteria in a fixed order.
+    """Apply the active filters in a fixed order (minimum traits -> must include -> search).
 
-    Returns (filtered_snps_df, funnel_steps, criteria_summary); funnel_steps = [(label, n_snps, n_genes)]
-    starting with the full pool and adding one step per active criterion.
-    """
+    Returns (filtered_snps_df, funnel, criteria_summary). funnel = {"total", "dna", "rna", "both",
+    "steps": [(label, n_snps)] (one per active filter), "final", "genes"} (genes = unique mapped genes of the
+    passing SNPs, case-insensitive)."""
     c = criteria if criteria is not None else Criteria(**kwargs)
     df = locus_df if locus_df is not None else pd.DataFrame(columns=LOCUS_COLUMNS)
-    steps = [("All SNPs", len(df), unique_gene_count(df))]
+    funnel = {"total": len(df), "dna": int(df["in_dna"].sum()) if len(df) else 0,
+              "rna": int(df["in_rna"].sum()) if len(df) else 0,
+              "both": int((df["in_dna"] & df["in_rna"]).sum()) if len(df) else 0, "steps": []}
     summary = []
 
-    def step(label, mask, text=None):
+    def step(label, text, mask):
         nonlocal df
         df = df[mask.astype(bool)] if len(df) else df
-        steps.append((label, len(df), unique_gene_count(df)))
-        summary.append(text or label)
+        funnel["steps"].append((label, len(df)))
+        summary.append(text)
 
-    if c.layer_mode != "any":
-        layer = LAYER_MODES[c.layer_mode]
-        step(layer, df["layers"].eq(layer), f"Layers: {layer}")
     if c.min_traits > 1:
-        step(f"≥ {c.min_traits} traits", df["trait_count"] >= c.min_traits, f"Traits >= {c.min_traits}")
+        step(f"≥ {c.min_traits} traits", f"Minimum traits >= {c.min_traits}", df["trait_count"] >= c.min_traits)
     if c.required_traits:
         need = set(c.required_traits)
-        step("Includes " + ", ".join(c.required_traits), df["traits"].map(lambda ts: need <= set(ts)),
-             "Must include: " + ", ".join(c.required_traits))
-    if c.require_tag_snp:
-        step("Tag SNP", df["is_tag_snp"], "Direct Tag SNP")
-    if c.require_tss_gene:
-        step("TSS ≤ 5 kb gene", df["has_tss_gene"], "Has TSS <= 5 kb gene")
-    if c.require_eqtl_gene:
-        step("Brain eQTL gene", df["has_eqtl_gene"], "Has GTEx brain eQTL gene")
-    if c.require_tss_eqtl_concordant:
-        step("TSS + eQTL concordant", df["tss_eqtl_concordant"], "TSS + Brain eQTL concordant")
-    if c.require_rna_gene:
-        step("RNA gene", df["has_rna_gene"], "Has mapped RNA gene")
+        step("Must include " + ", ".join(c.required_traits), "Must include trait(s): " + ", ".join(c.required_traits),
+             df["traits"].map(lambda ts: need <= set(ts)))
     if c.gene_query:
         q = c.gene_query.casefold()
         mask = [q in rsid.casefold() or any(q in g.casefold() for g in genes)
                 for rsid, genes in zip(df["rsid"], df["genes"])]
-        step(f"Search “{c.gene_query}”", pd.Series(mask, index=df.index, dtype=bool),
-             f"Search: {c.gene_query}")
-    return sort_candidates(df), steps, " | ".join(summary) if summary else "All SNPs (no criteria)"
+        step(f"Search “{c.gene_query}”", f"Search: {c.gene_query}", pd.Series(mask, index=df.index, dtype=bool))
+    funnel["final"] = len(df)
+    funnel["genes"] = unique_gene_count(df)
+    return sort_candidates(df), funnel, " | ".join(summary) if summary else "All loaded SNPs (no filters active)"
 
 
-def format_funnel(steps):
-    """'1,420 SNPs → 98 DNA + RNA → 9 TSS + eQTL concordant (6 unique mapped genes)' (all genes of the
-    SNPs at the last step, before any gene scope)."""
-    if not steps:
+def format_funnel(funnel):
+    """'7,368 SNPs loaded (DNA 4,813 · RNA 2,624; 69 in both) → ≥ 2 traits: 2,166 → Final: 2,166 SNPs
+    (1,234 unique genes)'."""
+    if not funnel:
         return ""
-    parts = [f"{steps[0][1]:,} SNPs"] + [f"{n:,} {label}" for label, n, _ in steps[1:]]
-    n_genes = steps[-1][2]
-    return " → ".join(parts) + f" ({n_genes:,} unique mapped gene{'' if n_genes == 1 else 's'})"
+    text = (f"{funnel['total']:,} SNPs loaded (DNA {funnel['dna']:,} · RNA {funnel['rna']:,}; "
+            f"{funnel['both']:,} in both)")
+    text += "".join(f" → {label}: {n:,}" for label, n in funnel["steps"])
+    n, genes = funnel["final"], funnel["genes"]
+    return text + f" → Final: {n:,} SNP{'' if n == 1 else 's'} ({genes:,} unique gene{'' if genes == 1 else 's'})"
 
 
 # ---------------------------------------------------------------------------
 # 3. Derived candidate genes
 # ---------------------------------------------------------------------------
-
-def _scoped_pairs(row, criteria):
-    """(gene, evidence) pairs of a locus kept under the 'evidence' gene scope: every active gene-level
-    requirement (TSS, eQTL, concordant, RNA gene) must hold for that SNP-gene pair."""
-    tss = {g.casefold() for g in row["tss_genes"] + row["concordant_genes"]}
-    eqtl = {g.casefold() for g in row["eqtl_genes"] + row["concordant_genes"]}
-    conc = {g.casefold() for g in row["concordant_genes"]}
-    rna = {g.casefold() for g in row["rna_genes"]}
-    keep = []
-    for gene in row["genes"]:
-        key = gene.casefold()
-        ok = ((not criteria.require_tss_gene or key in tss)
-              and (not criteria.require_eqtl_gene or key in eqtl)
-              and (not criteria.require_tss_eqtl_concordant or key in conc)
-              and (not criteria.require_rna_gene or key in rna))
-        if ok:
-            keep.append(gene)
-    return keep
-
-
-GENE_SCOPES = ("auto", "all", "evidence")
-
-
-def resolve_gene_scope(gene_scope, criteria=None):
-    """'auto' -> 'evidence' when a gene-evidence criterion is active, else 'all'; 'all' / 'evidence' as given."""
-    if gene_scope not in GENE_SCOPES:
-        raise ValueError(f"gene_scope must be one of {GENE_SCOPES}, got {gene_scope!r}")
-    if gene_scope == "auto":
-        return "evidence" if criteria is not None and criteria.gene_evidence_active else "all"
-    return gene_scope
-
-
-def describe_gene_scope(gene_scope, criteria=None):
-    """'Genes: evidence-matched (auto)' / 'Genes: all of the passing SNPs' ..."""
-    resolved = resolve_gene_scope(gene_scope, criteria)
-    text = "evidence-matched" if resolved == "evidence" else "all of the passing SNPs"
-    return f"Genes: {text}" + (" (auto)" if gene_scope == "auto" else "")
-
-
-def selection_summary(criteria_summary, gene_scope, criteria=None):
-    """Criteria summary plus the gene scope, e.g. 'Traits >= 2 | TSS + Brain eQTL concordant |
-    Genes: evidence-matched (auto)'."""
-    return f"{criteria_summary} | {describe_gene_scope(gene_scope, criteria)}"
-
-
-def candidate_gene_pairs(snps_df, gene_scope="all", criteria=None):
-    """{rsid: [genes]} under the gene scope ('all' = every mapped gene of a passing SNP;
-    'evidence' = only genes carrying the required evidence, see _scoped_pairs; 'auto' = resolve_gene_scope)."""
-    gene_scope = resolve_gene_scope(gene_scope, criteria)
-    out = {}
-    for row in snps_df.to_dict("records"):
-        out[row["rsid"]] = (_scoped_pairs(row, criteria) if gene_scope == "evidence" and criteria is not None
-                            else list(row["genes"]))
-    return out
-
 
 @dataclass
 class GeneTable:
@@ -356,22 +282,21 @@ class GeneTable:
     n_snps_without_gene: int
 
 
-def derive_candidate_genes(snps_df, gene_scope="all", criteria=None):
-    """One row per candidate gene (case-insensitive), from the passing SNPs."""
+def derive_candidate_genes(snps_df):
+    """One row per mapped gene (case-insensitive) of the passing SNPs, with supporting SNPs, traits and
+    evidence flags (TSS / eQTL / concordant from the DNA track, RNA overlap from the RNA track)."""
     if snps_df is None or snps_df.empty:
         return GeneTable(pd.DataFrame(columns=GENE_COLUMNS), 0)
-    pairs = candidate_gene_pairs(snps_df, gene_scope, criteria)
     agg, unmapped = {}, 0
     for row in snps_df.to_dict("records"):
-        genes = pairs[row["rsid"]]
-        if not genes:
+        if not row["genes"]:
             unmapped += 1
             continue
-        tss = {g.casefold() for g in row["tss_genes"] + row["concordant_genes"]}
-        eqtl = {g.casefold() for g in row["eqtl_genes"] + row["concordant_genes"]}
+        tss = {g.casefold() for g in list(row["tss_genes"]) + list(row["concordant_genes"])}
+        eqtl = {g.casefold() for g in list(row["eqtl_genes"]) + list(row["concordant_genes"])}
         conc = {g.casefold() for g in row["concordant_genes"]}
         rna = {g.casefold() for g in row["rna_genes"]}
-        for gene in genes:
+        for gene in row["genes"]:
             key = gene.casefold()
             a = agg.setdefault(key, {"gene": gene, "snps": set(), "traits": set(), "tag": False, "tss": False,
                                      "eqtl": False, "conc": False, "rna": False, "dna_layer": False})
@@ -485,21 +410,20 @@ def _trait_node(builder, trait):
     return builder.add_node(0, trait, trait, COLORS["trait"], f"<b>{trait}</b><br>Trait")
 
 
-def build_candidate_sankey_figure(snps_df, mode="detailed", max_snps=15, max_genes=20, gene_scope="all",
-                                  criteria=None):
+def build_candidate_sankey_figure(snps_df, mode="detailed", max_snps=15, max_genes=20):
     """Sankey of the passing candidates. mode 'detailed': Traits → SNPs → Genes (top `max_snps` SNPs,
     at most DETAILED_MAX_GENES genes); 'compact': Traits → Evidence layer → Genes (top `max_genes` genes).
     layout.meta = {"mode", "shown_snps", "total_snps", "shown_genes", "total_genes", "note"}."""
     if mode not in ("detailed", "compact"):
         raise ValueError("mode must be 'detailed' or 'compact'")
     if snps_df is None or snps_df.empty:
-        fig = _empty_figure("No candidate SNPs pass the current criteria")
+        fig = _empty_figure("No candidate SNPs pass the current filters")
         fig.update_layout(meta={"mode": mode, "shown_snps": 0, "total_snps": 0, "shown_genes": 0,
                                 "total_genes": 0, "note": ""})
         return fig
     snps = sort_candidates(snps_df)
-    pairs = candidate_gene_pairs(snps, gene_scope, criteria)
-    gene_table = derive_candidate_genes(snps, gene_scope, criteria).genes
+    pairs = dict(zip(snps["rsid"], snps["genes"].map(list)))
+    gene_table = derive_candidate_genes(snps).genes
     total_genes = len(gene_table)
     b = SankeyBuilder()
     notes = []
@@ -559,13 +483,11 @@ def build_candidate_sankey_figure(snps_df, mode="detailed", max_snps=15, max_gen
         trait_ev, ev_gene = {}, {}
         used_snps = set()
         for row in snps.to_dict("records"):
-            scoped = {g.casefold() for g in pairs[row["rsid"]]}
-            ev_pairs = [(g, e) for g, e in gene_evidence(row) if g.casefold() in scoped and g.casefold() in keep]
+            ev_pairs = [(g, e) for g, e in gene_evidence(row) if g.casefold() in keep]
             evidences = {e for _, e in ev_pairs}
-            dna_gene_keys = {g.casefold() for g in row["dna_genes"]}
-            if row["in_dna"] and not (dna_gene_keys & scoped):
+            if row["in_dna"] and not row["dna_genes"]:
                 evidences.add(EV_DNA_UNMAPPED)
-            if row["in_rna"] and not ({g.casefold() for g in row["rna_genes"]} & scoped):
+            if row["in_rna"] and not row["rna_genes"]:
                 evidences.add(EV_RNA)
             if not evidences:
                 continue
