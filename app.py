@@ -60,6 +60,15 @@ import snp_effects  # noqa: E402
 from rg_matrix import lower_triangle  # noqa: E402
 from gwas_preview import PREVIEW_ROWS, preview_gwas  # noqa: E402
 from upset_plot import clean_items, compute_upset, trait_item_sets, upset_figure  # noqa: E402
+from rg_network import build_rg_network, build_rg_network_figure  # noqa: E402
+import chr_pleiotropy_track as chr_track  # noqa: E402
+import candidate_explorer as cand  # noqa: E402
+import gprofiler_enrichment as gprof  # noqa: E402
+import dashboard_nav as nav  # noqa: E402
+from dashboard_nav import (  # noqa: E402
+    MAIN_TABS, ROADMAP, TAB_CANDIDATE, TAB_LDSC, TAB_METHYLATION, TAB_MUNGE, TAB_PIPELINE, TAB_VIEWS, VIEW_DNA,
+    VIEW_H2, VIEW_KEYS, VIEW_MULTI, VIEW_RG, VIEW_RNA,
+)
 
 RUNS_DIR = ROOT / "logs" / "runs"
 # SNP effect inspector (DNA & RNA tabs): per-trait raw GWAS extracts, harmonized in snp_effects.py
@@ -90,7 +99,12 @@ LDSC_METRIC_RE = {
 }
 RG_DIR = ROOT / "results" / "ldsc_rg"
 RG_STDOUT_DIR = RG_DIR / "stdout"
-RG_MODES = ["All-vs-All Matrix", "Target vs. Panel (Hub & Spokes)"]
+RG_MODES = ["All-vs-All Matrix", "Target vs. Panel (Hub & Spokes)", "Network Graph"]
+# Network Graph controls (label -> rg_network argument)
+RG_NET_SIGNIFICANCE = {"BH FDR": "fdr", "Nominal P": "p", "All pairs": "all"}
+RG_NET_SIGNS = {"All": "both", "Positive only": "positive", "Negative only": "negative"}
+RG_NET_LAYOUTS = {"Force-directed": "force", "Circular": "circular"}
+RG_NET_COLORS = {"Cluster": "cluster", "Degree (edges shown)": "degree", "Heritability (h²)": "h2"}
 # Diverging blue <-> red with a neutral gray midpoint at rg = 0
 RG_COLORSCALE = [[0.0, "#184f95"], [0.25, "#6da7ec"], [0.5, "#f0efec"], [0.75, "#ec8f8e"], [1.0, "#a32c2b"]]
 RG_SIG_COLOR = "#2a78d6"
@@ -116,26 +130,38 @@ RNA_GENE_SOURCES = {
     "Ensembl REST API (GRCh37)": "ensembl",
 }
 RNA_GENES_TABLE = ROOT / "results" / "rna" / "rna_sig_genes.tsv"
-# Main tabs in roadmap order. The active label lives in st.session_state[MAIN_TAB_KEY], so the
-# roadmap cards and "Next step" buttons can switch tabs; every tab still renders on each run.
+# Chromosome Pleiotropy Track controls (label -> chr_pleiotropy_track argument)
+CHR_TRACK_COLORS = {
+    "Chromosome (alternating)": "chromosome",
+    "Tag SNP vs. LD proxy": "category",
+    "Highlight Multi-Omics (DNA + RNA)": "multiomics",
+}
+CHR_TRACK_SNP_SETS = {"All SNPs": None, "Tag SNPs only": chr_track.TAG_SNP, "LD proxies only": chr_track.LD_PROXY}
+# Candidate Explorer (label -> candidate_explorer argument) and its downstream handoff
+CAND_SANKEY_MODES = {
+    "Detailed: Traits → SNPs → Genes": "detailed",
+    "Compact: Traits → Evidence Layer → Genes": "compact",
+}
+CAND_DEFAULTS = {"cand_exp_min_traits": 1, "cand_exp_required": [], "cand_exp_search": "",
+                 "cand_exp_exclude_mhc": False}
+# st.session_state[CANDIDATE_SELECTION_KEY] = {snps, genes, criteria_summary, snps_df, genes_df, traits}: the
+# current Candidate Explorer result, read by downstream (enrichment) features
+CANDIDATE_SELECTION_KEY = "candidate_explorer_selection"
+# On-demand g:Profiler enrichment inside the Candidate Explorer (keys cand_exp_gprof_*)
+GPROF_DEFAULTS = {
+    "cand_exp_gprof_sources": list(gprof.DEFAULT_SOURCES), "cand_exp_gprof_background": "annotated",
+    "cand_exp_gprof_method": "fdr", "cand_exp_gprof_driver": False, "cand_exp_gprof_use_custom": False,
+    "cand_exp_gprof_custom": "", "cand_exp_gprof_x": "neg_log10_p", "cand_exp_gprof_top_n": 20,
+    "cand_exp_gprof_export": "png",
+}
+GPROF_RESULT_KEY = "cand_exp_gprof_result"     # {"key": query hash, "result": EnrichmentResult}
+GPROF_CACHE_DIR = ROOT / "results" / ".cache" / "gprofiler"
+# Main tabs (one per roadmap step) and the view pills of Steps 2 and 5: see scripts/dashboard_nav.py.
+# The active tab label lives in st.session_state[MAIN_TAB_KEY], the active view in
+# st.session_state[VIEW_KEYS[tab]], so roadmap cards and "Next step" buttons can switch both.
 MAIN_TAB_KEY = "main_tab"
-TAB_PIPELINE = "1 · 🚀 Pipeline"
-TAB_DNA = "2 · 🧬 DNA Methylation"
-TAB_RNA = "2 · 🔬 RNA Methylation"
-TAB_MULTI = "2 · 🔗 Multi-Omics Overlap"
-TAB_MUNGE = "3 · 🧹 Munge Sumstats"
-TAB_H2 = "4 · 🌱 Heritability (h²)"
-TAB_RG = "4 · 📊 Genetic Correlations (rg)"
-MAIN_TABS = [TAB_PIPELINE, TAB_DNA, TAB_RNA, TAB_MULTI, TAB_MUNGE, TAB_H2, TAB_RG]
-TAB_HTML_NAMES = {TAB_RG: "Genetic Correlations (r<sub>g</sub>)"}   # step headers (HTML allowed there)
 NAV_ACCENT = "#4c5fd5"   # indigo: active roadmap card, tab pill and next-step buttons only
 DANGER = "#d33b3b"       # red is reserved for failures and the Cancel run button
-ROADMAP = [  # (step, title, first tab of the stage, tabs of the stage)
-    (1, "Select Sumstats", TAB_PIPELINE, [TAB_PIPELINE]),
-    (2, "DNA / RNA Methylation", TAB_DNA, [TAB_DNA, TAB_RNA, TAB_MULTI]),
-    (3, "Munge Sumstats", TAB_MUNGE, [TAB_MUNGE]),
-    (4, "Heritability & Genetic Correlations", TAB_H2, [TAB_H2, TAB_RG]),
-]
 STAGE_BADGES = {  # status -> (label, icon, st.badge color)
     "ready": ("Ready", ":material/check_circle:", "green"),
     "partial": ("Partial", ":material/timelapse:", "orange"),
@@ -462,7 +488,7 @@ def trait_sharing_filter(df: pd.DataFrame, key: str) -> pd.DataFrame:
     selected = set(st.multiselect(
         "Traits to count",
         all_traits,
-        key=traits_key,
+        key=traits_key, persist_state="page",
         help="Traits with at least one BH-significant SNP in the latest run.",
     ))
     not_counted = [t for t in all_traits if t not in selected]
@@ -479,9 +505,9 @@ def trait_sharing_filter(df: pd.DataFrame, key: str) -> pd.DataFrame:
     if max_n > 1:
         if slider_key in st.session_state:
             st.session_state[slider_key] = min(max(int(st.session_state[slider_key]), 1), max_n)
-            min_n = st.slider("Present in ≥ N selected traits", 1, max_n, key=slider_key)
+            min_n = st.slider("Present in ≥ N selected traits", 1, max_n, key=slider_key, persist_state="page")
         else:
-            min_n = st.slider("Present in ≥ N selected traits", 1, max_n, 1, key=slider_key)
+            min_n = st.slider("Present in ≥ N selected traits", 1, max_n, 1, key=slider_key, persist_state="page")
     else:
         min_n = 1
     return df.assign(N_SELECTED=n_selected)[n_selected >= min_n]
@@ -521,23 +547,23 @@ def upset_section(view: pd.DataFrame, prefix: str, traits: list, gene_sets: dict
     """
     st.subheader("Cross-trait overlap (UpSet)")
     c_entity, c_degree, c_top, c_sort = st.columns([1.1, 1, 1.3, 1.3])
-    entity = c_entity.radio("Count", ["SNPs", "Genes"], horizontal=True, key=f"{prefix}_upset_entity")
+    entity = c_entity.radio("Count", ["SNPs", "Genes"], horizontal=True, key=f"{prefix}_upset_entity", persist_state="page")
     max_degree = max(len(traits), 2)
     degree_key = f"{prefix}_upset_min_degree"
     if degree_key in st.session_state:   # the trait selection may have shrunk since the last run
         st.session_state[degree_key] = min(max(int(st.session_state[degree_key] or 2), 1), max_degree)
-        min_degree = c_degree.number_input("Min. traits per intersection", 1, max_degree, step=1, key=degree_key,
+        min_degree = c_degree.number_input("Min. traits per intersection", 1, max_degree, step=1, key=degree_key, persist_state="page",
                                            help="2 keeps cross-trait overlaps only; 1 adds single-trait items.")
     else:
-        min_degree = c_degree.number_input("Min. traits per intersection", 1, max_degree, 2, step=1, key=degree_key,
+        min_degree = c_degree.number_input("Min. traits per intersection", 1, max_degree, 2, step=1, key=degree_key, persist_state="page",
                                            help="2 keeps cross-trait overlaps only; 1 adds single-trait items.")
     min_degree = int(min_degree)
-    top_n = c_top.slider("Top intersections", 5, 40, 20, key=f"{prefix}_upset_top_n")
-    sort_by = UPSET_SORTS[c_sort.selectbox("Sort by", list(UPSET_SORTS), key=f"{prefix}_upset_sort")]
+    top_n = c_top.slider("Top intersections", 5, 40, 20, key=f"{prefix}_upset_top_n", persist_state="page")
+    sort_by = UPSET_SORTS[c_sort.selectbox("Sort by", list(UPSET_SORTS), key=f"{prefix}_upset_sort", persist_state="page")]
 
     if entity == "Genes":
         names = list(gene_sets)
-        name = st.selectbox("Gene set", names, key=f"{prefix}_upset_gene_set") if len(names) > 1 else names[0]
+        name = st.selectbox("Gene set", names, key=f"{prefix}_upset_gene_set", persist_state="page") if len(names) > 1 else names[0]
         cells, item_label, unit = gene_sets[name], "genes", "gene"
     else:
         cells, item_label, unit = view["SNP"], "SNPs", "SNP"
@@ -572,7 +598,7 @@ def upset_section(view: pd.DataFrame, prefix: str, traits: list, gene_sets: dict
     # sort or top N) starts a fresh selectbox instead of keeping a selection that no longer exists
     labels = [x.label(item_label) for x in data.intersections]
     inspect_key = f"{prefix}_upset_inspect_{zlib.crc32(chr(31).join(labels).encode('utf-8')):08x}"
-    chosen = data.intersections[labels.index(st.selectbox("Inspect intersection", labels, key=inspect_key))]
+    chosen = data.intersections[labels.index(st.selectbox("Inspect intersection", labels, key=inspect_key, persist_state="page"))]
     members = set(chosen.items)
     if entity == "Genes":
         snps_of = {}
@@ -595,6 +621,477 @@ def upset_section(view: pd.DataFrame, prefix: str, traits: list, gene_sets: dict
         mime="text/tab-separated-values",
         key=f"{prefix}_upset_download",
     )
+
+
+def chr_position_stamps() -> tuple:
+    """(label, path, mtime) of every local hg19 SNP-position source that exists, in priority order;
+    keys the position cache so a new run or annotation refreshes it."""
+    rna_cfg = config.get("rna") or {}
+    ucsc_cache = ROOT / rna_cfg.get("ucsc_cache_file", "results/.cache/ucsc_hg19_genes_cache.json")
+    ensembl_cache = ROOT / rna_cfg.get("ensembl_cache_file", "results/.cache/ensembl_grch37_genes_cache.json")
+    ld_dir = ROOT / (config.get("ldsc") or {}).get("ld_ref_chr", "data/reference/LDscores/")
+    candidates = [
+        (chr_track.SRC_RNA_TABLE, RNA_GENES_TABLE),
+        (chr_track.SRC_DBSNP_CACHE, ucsc_cache.parent / chr_track.UCSC_POSITIONS_CACHE),
+        (chr_track.SRC_GENE_CACHE, ucsc_cache),
+        (chr_track.SRC_GENE_CACHE, ensembl_cache),
+    ]
+    stamps = [(label, str(path), path.stat().st_mtime) for label, path in candidates if path.is_file()]
+    ld_files = sorted(ld_dir.glob("*.l2.ldscore.gz")) if ld_dir.is_dir() else []
+    if ld_files:
+        stamps.append((chr_track.SRC_LDSC, str(ld_dir), max(f.stat().st_mtime for f in ld_files)))
+    return tuple(stamps)
+
+
+@st.cache_data(show_spinner="Reading local hg19 SNP positions (no online lookup)…")
+def local_snp_positions(snps: tuple, stamps: tuple) -> dict:
+    """{rsID: (chrom, pos, source)} for `snps` from local files only (see chr_position_stamps)."""
+    sources = []
+    for label, path, _ in stamps:
+        if label == chr_track.SRC_LDSC:
+            positions = chr_track.read_ldscore_positions(path, snps)
+        elif label == chr_track.SRC_RNA_TABLE:
+            positions = chr_track.read_table_positions(path)
+        else:
+            positions = chr_track.read_cache_positions(path)
+        sources.append((label, positions))
+    return chr_track.merge_position_sources(sources, snps)
+
+
+@st.cache_data(show_spinner=False)
+def dna_track_lookups(cpg_path: str, cpg_mtime: float, map_path: str, map_mtime: float) -> tuple:
+    """(CpG hg19 positions, ASM tag-SNP set) from the DNA reference tables."""
+    return chr_track.read_cpg_positions(cpg_path), chr_track.read_tag_snps(map_path)
+
+
+def dna_reference_lookups() -> tuple:
+    """(CpG hg19 positions, ASM tag-SNP set) for the configured DNA reference tables (cached on mtimes)."""
+    dna_cfg = config.get("dna") or {}
+    cpg_path = ROOT / dna_cfg.get("cpg_coordinates", "data/annotations/cpg_coordinates_hg19.tsv")
+    map_path = ROOT / dna_cfg.get("mapping_table", "data/methylation/DNA_ASM_mapping_table.tsv")
+    return dna_track_lookups(
+        str(cpg_path), cpg_path.stat().st_mtime if cpg_path.exists() else 0.0,
+        str(map_path), map_path.stat().st_mtime if map_path.exists() else 0.0,
+    )
+
+
+def chr_track_records(view: pd.DataFrame, track: str, positions: dict, cpg_fallback: bool) -> pd.DataFrame:
+    """Per-SNP records of a filtered Step 2 table for chr_pleiotropy_track (trait count = N selected)."""
+    selected = set(st.session_state.get(f"{track}_traits", []))
+    multi = dna_snps & rna_snps
+    cpg_coords, tags = dna_reference_lookups() if track == "dna" else ({}, set())
+    rows = []
+    for row in view.itertuples(index=False):
+        hit = positions.get(row.SNP)
+        approximate = False
+        if hit is None and cpg_fallback and track == "dna":
+            cpg = chr_track.cpg_position(row.CPG_IDS, cpg_coords)
+            if cpg is not None:
+                hit, approximate = (cpg[0], cpg[1], chr_track.SRC_CPG), True
+        if track == "dna":
+            gene = row.CONCORDANT_GENES if row.CONCORDANT_GENES not in ("", "NA") else row.CPG_GENES_5KB
+            category = chr_track.TAG_SNP if row.SNP in tags else chr_track.LD_PROXY
+        else:
+            gene, category = row.GENES, None
+        rows.append({
+            "rsid": row.SNP, "chrom": hit[0] if hit else None, "pos": hit[1] if hit else None,
+            "trait_count": row.N_SELECTED, "traits": [t for t in row.TRAIT_LIST if t in selected],
+            "gene": gene, "category": category, "multi_omics": row.SNP in multi,
+            "pos_source": hit[2] if hit else "", "approximate": approximate,
+        })
+    return pd.DataFrame(rows, columns=chr_track.LOCI_COLUMNS)
+
+
+def chr_track_section(view: pd.DataFrame, track: str) -> None:
+    """hg19 Chromosome Pleiotropy Track (lollipop / ideogram) of a filtered Step 2 table.
+    Local coordinates only; widget keys {track}_chr_track_*."""
+    key = f"{track}_chr_track"
+    st.subheader("Chromosome pleiotropy track (hg19)")
+    if view.empty:
+        st.info("No SNPs in the table above. Relax the filters to see the chromosome track.")
+        return
+    positions = local_snp_positions(effect_universe, chr_position_stamps())
+
+    is_dna = track == "dna"
+    if is_dna:
+        c_set, c_fallback = st.columns([1, 2], vertical_alignment="bottom")
+        snp_set = c_set.selectbox("SNPs", list(CHR_TRACK_SNP_SETS), key=f"{key}_snp_set", persist_state="page",
+                                  help="Tag SNP = ASM tag SNP of at least one CpG (DNA_ASM_mapping_table.tsv).")
+        cpg_fallback = c_fallback.checkbox(
+            "Place SNPs without a local hg19 position at their ASM CpG (approximate)", value=False,
+            key=f"{key}_cpg_fallback", persist_state="page",
+            help="DNA tables store no SNP positions. Exact positions come from local files (LDSC HapMap3 "
+            "reference, RNA annotation table and caches); the others can be drawn at the lower-median hg19 "
+            "position of their linked CpGs (open markers; ASM SNPs can lie up to ~1 Mb from their CpG).",
+        )
+    else:
+        snp_set, cpg_fallback = "All SNPs", False
+    records = chr_track_records(view, track, positions, cpg_fallback)
+
+    views = [chr_track.ALL_CHROMOSOMES] + chr_track.present_chromosomes(records)
+    if st.session_state.get(f"{key}_view") not in views:
+        st.session_state[f"{key}_view"] = chr_track.ALL_CHROMOSOMES
+    max_n = max(int(view["N_SELECTED"].max()), 1)
+    min_key = f"{key}_min_traits"
+    st.session_state[min_key] = min(max(int(st.session_state.get(min_key, 2)), 1), max_n)
+    colors = list(CHR_TRACK_COLORS) if is_dna else [c for c, v in CHR_TRACK_COLORS.items() if v != "category"]
+
+    c_view, c_min, c_color, c_labels = st.columns([1.1, 1.2, 1.4, 1.1])
+    chosen_view = c_view.selectbox("View", views, key=f"{key}_view", persist_state="page",
+                                   help="Whole genome, or one chromosome with its real hg19 position in Mb.")
+    if max_n > 1:
+        min_traits = c_min.slider("Minimum traits", 1, max_n, key=min_key, persist_state="page",
+                                  help="Present in at least this many selected traits.")
+    else:
+        min_traits = 1
+        c_min.caption("Minimum traits: 1 (no SNP is shared by more than one selected trait).")
+    color_label = c_color.selectbox("Color / highlight", colors, key=f"{key}_color", persist_state="page")
+    top_k = c_labels.slider("Peak labels (top K)", 0, 20, 8, key=f"{key}_labels", persist_state="page")
+
+    data = chr_track.prepare_chr_track_data(records, min_traits, chosen_view, CHR_TRACK_SNP_SETS[snp_set])
+    st.plotly_chart(chr_track.build_chr_pleiotropy_figure(data, CHR_TRACK_COLORS[color_label], top_k),
+                    width="stretch", key=f"{key}_chart")
+
+    spanned = data.chromosomes_spanned
+    summary = (f"**{data.n_loci:,}** SNPs plotted on **{len(spanned)}** chromosome{'s' if len(spanned) != 1 else ''}"
+               f" · minimum {min_traits} selected trait{'s' if min_traits != 1 else ''}")
+    if data.n_loci:
+        sources = data.loci["pos_source"].value_counts()
+        summary += " · positions: " + ", ".join(f"{n:,} {label}" for label, n in sources.items())
+    st.markdown(summary)
+    notes = []
+    if data.n_unmapped:
+        hint = (" Tick *Place SNPs … at their ASM CpG* to draw them approximately." if is_dna and not cpg_fallback
+                else " Run the RNA gene annotation (RNA Methylation Only) to add positions." if not is_dna else "")
+        notes.append(f"{data.n_unmapped:,} SNP{'s' if data.n_unmapped != 1 else ''} passing the filters "
+                     f"{'have' if data.n_unmapped != 1 else 'has'} no local hg19 position and "
+                     f"{'are' if data.n_unmapped != 1 else 'is'} not plotted (no online lookup).{hint}")
+    if data.n_approximate:
+        notes.append(f"{data.n_approximate:,} SNPs are drawn at their ASM CpG position (open markers, approximate).")
+    if data.n_other_chrom:
+        notes.append(f"{data.n_other_chrom:,} SNPs passing the filters lie on other chromosomes.")
+    if notes:
+        st.caption(" ".join(notes))
+
+    with st.expander(f"Loci in view ({data.n_loci:,})"):
+        loci = data.loci.assign(
+            _o=data.loci["chrom"].map(chr_track.CHROM_ORDER.index),
+            traits=data.loci["traits"].map(", ".join),
+        ).sort_values(["trait_count", "_o", "pos"], ascending=[False, True, True])
+        columns = {"rsid": "rsID", "chrom": "chr", "pos": "pos (hg19)", "trait_count": "trait_count",
+                   "gene": "gene", "traits": "traits"}
+        if is_dna:
+            columns["category"] = "category"
+        columns.update({"multi_omics": "multi_omics", "pos_source": "position source"})
+        table = loci[list(columns)].rename(columns=columns)
+        st.dataframe(table, hide_index=True, width="stretch", height=min(400, 38 + 35 * max(len(table), 1)))
+        st.download_button(
+            "⬇️ Export loci (TSV)", table.to_csv(sep="\t", index=False).encode("utf-8"),
+            file_name=f"chromosome_track_{track}_{chosen_view.replace(' ', '_')}.tsv",
+            mime="text/tab-separated-values", key=f"{key}_download",
+        )
+
+
+def table_mtime(path: Path) -> float:
+    return path.stat().st_mtime if path.exists() else 0.0
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def candidate_locus_table(dna_mtime: float, rna_mtime: float, traits: tuple) -> pd.DataFrame:
+    """Unified one-row-per-rsID table of both pleiotropy tables for the counted traits (mtimes key the
+    cache; 0.0 = table missing)."""
+    dna = load_pleiotropy(str(DNA_TABLE), dna_mtime) if dna_mtime else None
+    rna = load_pleiotropy(str(RNA_TABLE), rna_mtime) if rna_mtime else None
+    tags = dna_reference_lookups()[1] if dna is not None else set()
+    return cand.build_candidate_locus_table(dna, rna, traits, tags)
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def candidate_selection(dna_mtime: float, rna_mtime: float, traits: tuple, criteria: tuple, stamps: tuple) -> tuple:
+    """(passing SNPs, funnel, criteria summary, gene table, SNPs without a gene, assay background genes) for one
+    filter set (criteria = (min_traits, required_traits, gene_query, exclude_mhc)). Local hg19 SNP positions
+    (same sources as the chromosome track; stamps = chr_position_stamps()) are read only when exclude_mhc."""
+    locus = candidate_locus_table(dna_mtime, rna_mtime, traits)
+    c = cand.Criteria(*criteria)
+    # sorted rsIDs = the chromosome track's effect_universe -> shares its local_snp_positions cache entry
+    positions = local_snp_positions(tuple(sorted(locus["rsid"])), stamps) if c.exclude_mhc else None
+    snps, funnel, summary = cand.filter_candidates(locus, c, positions)
+    genes = cand.derive_candidate_genes(snps)
+    background = cand.background_genes(locus, c.exclude_mhc, positions)
+    return snps, funnel, summary, genes.genes, genes.n_snps_without_gene, background
+
+
+def check(flag) -> str:
+    return "✓" if flag else "—"
+
+
+def candidate_explorer_section() -> None:
+    """Candidate SNP / gene selection with three filters (minimum traits, must-include traits, rsID / gene
+    search) over every loaded trait. Widget keys cand_exp_*; result handed off in
+    st.session_state[CANDIDATE_SELECTION_KEY]."""
+    has_dna = dna_table is not None and len(dna_table) > 0
+    has_rna = rna_table is not None and len(rna_table) > 0
+    if not (has_dna and has_rna):
+        missing, present = ("DNA", "RNA") if not has_dna else ("RNA", "DNA")
+        st.info(f"No {missing} methylation results yet: candidates come from the {present} track only. "
+                f"Run **{missing} Methylation Only** from Step 1 to add them.")
+    for key, value in CAND_DEFAULTS.items():
+        st.session_state.setdefault(key, value)
+
+    traits = list(effect_traits)   # every trait of the loaded pleiotropy tables is counted
+    dna_mtime, rna_mtime = table_mtime(DNA_TABLE) if has_dna else 0.0, table_mtime(RNA_TABLE) if has_rna else 0.0
+    locus = candidate_locus_table(dna_mtime, rna_mtime, tuple(traits))
+
+    # Reconcile stale widget state before the widgets are created
+    max_n = max(int(locus["trait_count"].max()) if len(locus) else 1, 1)
+    st.session_state["cand_exp_min_traits"] = min(max(int(st.session_state["cand_exp_min_traits"]), 1), max_n)
+    st.session_state["cand_exp_required"] = [t for t in st.session_state["cand_exp_required"] if t in traits]
+
+    with st.container(border=True, key="cand_exp_filters"):
+        st.markdown("**Filters** · SNPs of the DNA and RNA pleiotropy tables, counted over all loaded traits")
+        c_min, c_req, c_search = st.columns([1, 1.6, 1.1], vertical_alignment="bottom")
+        if max_n > 1:
+            min_traits = c_min.slider("Minimum traits", 1, max_n, key="cand_exp_min_traits")
+        else:
+            min_traits = 1
+            c_min.caption("Minimum traits: 1 (no SNP is shared by more than one loaded trait).")
+        required = c_req.multiselect("Must include trait(s)", traits, key="cand_exp_required",
+                                     help="A SNP passes only if it is significant in every trait listed here.")
+        query = c_search.text_input("Search rsID / Gene", key="cand_exp_search",
+                                    help="Case-insensitive substring of the rsID or of any mapped gene.")
+        exclude_mhc = st.toggle(
+            "Exclude extended MHC (chr6:25–34 Mb)", key="cand_exp_exclude_mhc",
+            help="Sensitivity check: drops SNPs at GRCh37/hg19 chr6:25,000,000–34,000,000 so long-range LD across the "
+            "HLA / histone clusters cannot dominate the candidates and the pathway enrichment (its assay background "
+            "too). SNP positions come from local files only; SNPs without a local position are kept.")
+    criteria = cand.Criteria(min_traits, tuple(required), query, exclude_mhc)
+    snps, funnel, summary, genes, n_without_gene, background = candidate_selection(
+        dna_mtime, rna_mtime, tuple(traits),
+        (criteria.min_traits, criteria.required_traits, criteria.gene_query, criteria.exclude_mhc),
+        chr_position_stamps())
+
+    with st.container(border=True, key="cand_exp_funnel"):
+        st.markdown("**Filter funnel** · " + cand.format_funnel(funnel))
+        st.caption(f"Criteria: {summary}")
+        if criteria.exclude_mhc:
+            unmapped = funnel["mhc_unmapped"]
+            st.caption(f"Non-MHC filter: {funnel['mhc_excluded']:,} SNP{'' if funnel['mhc_excluded'] == 1 else 's'} "
+                       f"with a local hg19 position in chr6:25–34 Mb excluded. "
+                       + (f"{unmapped:,} of the {funnel['final']:,} passing SNPs have no local hg19 position and were "
+                          "kept unchecked." if unmapped else "Every passing SNP has a local hg19 position."))
+
+    gene_list = genes["gene"].tolist()
+    st.session_state[CANDIDATE_SELECTION_KEY] = {
+        "snps": sorted(snps["rsid"]), "genes": sorted(gene_list, key=str.casefold),
+        "criteria_summary": summary, "snps_df": snps, "genes_df": genes, "traits": traits,
+        "exclude_mhc": criteria.exclude_mhc, "background_genes": background,
+    }
+    st.caption(f"Active candidate set: **{len(snps):,} SNP{'' if len(snps) == 1 else 's'} · "
+               f"{len(gene_list):,} mapped gene{'' if len(gene_list) == 1 else 's'}**, ready for downstream enrichment.")
+
+    st.session_state.setdefault("cand_exp_output", "snps")
+    labels = {"snps": f"Candidate SNPs ({len(snps):,})", "genes": f"Derived Candidate Genes ({len(gene_list):,})"}
+    output = st.segmented_control("Output", list(labels), format_func=labels.get, key="cand_exp_output",
+                                  label_visibility="collapsed") or "snps"
+    join = ", ".join
+    if output == "snps":
+        shown = pd.DataFrame({
+            "rsID": snps["rsid"], "Layers": snps["layers"], "Traits": snps["trait_count"],
+            "DNA traits": snps["dna_trait_count"], "RNA traits": snps["rna_trait_count"],
+            "Tag SNP": snps["is_tag_snp"].map(check), "TSS ≤ 5 kb": snps["has_tss_gene"].map(check),
+            "Brain eQTL": snps["has_eqtl_gene"].map(check), "TSS = eQTL": snps["tss_eqtl_concordant"].map(check),
+            "RNA Gene": snps["has_rna_gene"].map(check), "Gene(s)": snps["genes"].map(join),
+            "Trait List": snps["traits"].map(join),
+        })
+        st.dataframe(shown, hide_index=True, width="stretch", height=min(460, 38 + 35 * max(len(shown), 1)))
+        export = snps.drop(columns=["evidence_categories"]).assign(**{
+            col: snps[col].map(join) for col in ("traits", "dna_traits", "rna_traits", "tss_genes", "eqtl_genes",
+                                                 "concordant_genes", "dna_genes", "rna_genes", "genes")
+        })
+        st.download_button("⬇️ Download Candidate SNPs (.tsv)", export.to_csv(sep="\t", index=False).encode("utf-8"),
+                           file_name="candidate_snps.tsv", mime="text/tab-separated-values",
+                           key="cand_exp_download_snps")
+    else:
+        shown = pd.DataFrame({
+            "Gene": genes["gene"], "Layers": genes["layers"], "Passing SNPs": genes["passing_snps_count"],
+            "Traits": genes["trait_count"], "Tag SNP": genes["has_tag_snp"].map(check),
+            "TSS ≤ 5 kb": genes["has_tss"].map(check), "Brain eQTL": genes["has_eqtl"].map(check),
+            "TSS = eQTL": genes["has_tss_eqtl_concordant"].map(check), "RNA overlap": genes["has_rna_overlap"].map(check),
+            "Supporting SNPs": genes["supporting_snps"].map(join), "Trait List": genes["traits"].map(join),
+        })
+        st.dataframe(shown, hide_index=True, width="stretch", height=min(460, 38 + 35 * max(len(shown), 1)))
+        if n_without_gene:
+            st.caption(f"{n_without_gene:,} passing SNP{'s have' if n_without_gene != 1 else ' has'} no mapped gene "
+                       f"and {'are' if n_without_gene != 1 else 'is'} not listed here.")
+        export = genes.assign(supporting_snps=genes["supporting_snps"].map(join), traits=genes["traits"].map(join))
+        c_tsv, c_txt, _ = st.columns([1, 1, 2])
+        c_tsv.download_button("⬇️ Download Candidate Genes (.tsv)",
+                              export.to_csv(sep="\t", index=False).encode("utf-8"),
+                              file_name="candidate_genes.tsv", mime="text/tab-separated-values",
+                              key="cand_exp_download_genes", width="stretch")
+        c_txt.download_button("⬇️ Download Gene List (.txt)", ("\n".join(gene_list) + "\n" if gene_list else "").encode("utf-8"),
+                              file_name="candidate_gene_list.txt", mime="text/plain",
+                              key="cand_exp_download_gene_list", width="stretch")
+
+    st.subheader("Candidate flow (Sankey)")
+    c_mode, c_max = st.columns([2, 1], vertical_alignment="bottom")
+    mode_label = c_mode.radio("Mode", list(CAND_SANKEY_MODES), key="cand_exp_sankey_mode", horizontal=True)
+    mode = CAND_SANKEY_MODES[mode_label]
+    if mode == "detailed":
+        max_snps = c_max.slider("Max SNPs to display", 1, 50, 15, key="cand_exp_sankey_max_snps")
+        max_genes = 20
+    else:
+        max_genes = c_max.slider("Max genes to display", 1, 60, 20, key="cand_exp_sankey_max_genes")
+        max_snps = 15
+    fig = cand.build_candidate_sankey_figure(snps, mode, max_snps, max_genes)
+    st.plotly_chart(fig, width="stretch", key="cand_exp_sankey_chart")
+    if len(snps):
+        legend = ("SNP colors: violet = Multi-Omics (DNA + RNA), dark blue = DNA tag SNP, light blue = DNA LD proxy, "
+                  "teal = RNA m6A; ribbons take the SNP color." if mode == "detailed" else
+                  "Middle column = evidence layer of each SNP-gene link (a DNA gene takes its strongest DNA evidence: "
+                  "concordant > brain eQTL > TSS ≤ 5 kb); ribbon width = number of SNPs.")
+        st.caption(legend)
+    gprofiler_section(st.session_state[CANDIDATE_SELECTION_KEY])
+
+
+def gprof_go_driver(row) -> str:
+    return ("✓" if row["highlighted"] else "—") if str(row["source"]).startswith("GO:") else "n/a"
+
+
+def gprofiler_section(selection: dict) -> None:
+    """On-demand g:Profiler enrichment of the Candidate Explorer genes (keys cand_exp_gprof_*). Queries only on
+    the Run button; results are cached on disk (results/.cache/gprofiler/) and kept in session state. The assay
+    background is selection["background_genes"] (non-MHC when selection["exclude_mhc"])."""
+    universe, non_mhc = selection["background_genes"], selection["exclude_mhc"]
+    st.divider()
+    c_title, c_guide = st.columns([3, 1], vertical_alignment="center")
+    c_title.subheader("Pathway & GO Enrichment (g:Profiler)")
+    with c_guide.container(horizontal=True, horizontal_alignment="right"):
+        with st.popover("More info · Databases & settings", type="tertiary", icon=":material/info:",
+                        key="cand_exp_gprof_guide"), st.container(key="cand_exp_gprof_guide_body", gap="small"):
+            st.markdown(gprof.database_guide_markdown())
+    for key, value in GPROF_DEFAULTS.items():
+        st.session_state.setdefault(key, value)
+    st.session_state["cand_exp_gprof_sources"] = [s for s in st.session_state["cand_exp_gprof_sources"]
+                                                  if s in gprof.SOURCES]
+
+    with st.expander("Optional: paste or edit custom gene list", expanded=False):
+        use_custom = st.checkbox("Use this gene list instead of the Candidate Explorer genes",
+                                 key="cand_exp_gprof_use_custom")
+        custom_text = st.text_area("Gene symbols (one per line, or separated by commas / spaces)",
+                                   key="cand_exp_gprof_custom", height=120,
+                                   help="For ad-hoc tests; the Candidate Explorer filters above stay unchanged.")
+    custom_genes = gprof.clean_genes(custom_text)
+    if use_custom and custom_genes:
+        genes = custom_genes
+        st.caption(f"Input: **{len(genes):,} unique gene{'' if len(genes) == 1 else 's'}** from the custom list "
+                   "(not filtered by the Candidate Explorer filters or the Non-MHC toggle)")
+    else:
+        genes = gprof.clean_genes(selection["genes"])
+        st.caption(f"Input: **{len(genes):,} unique gene{'' if len(genes) == 1 else 's'}** from "
+                   f"{len(selection['snps']):,} SNP{'' if len(selection['snps']) == 1 else 's'} · "
+                   f"Criteria: {selection['criteria_summary']}"
+                   + (" · custom list is empty, using the candidate genes" if use_custom else ""))
+
+    c_src, c_bg, c_method, c_driver, c_run = st.columns([1.9, 1.5, 1.1, 1.05, 0.9], vertical_alignment="bottom")
+    sources = c_src.multiselect("Databases", list(gprof.SOURCES), key="cand_exp_gprof_sources",
+                                help="GO:BP / GO:MF / GO:CC = Gene Ontology biological process / molecular function "
+                                "/ cellular component; REAC = Reactome; KEGG; WP = WikiPathways.")
+    domain_scope = c_bg.selectbox(
+        "Background", list(gprof.DOMAIN_SCOPES), key="cand_exp_gprof_background",
+        format_func=lambda s: ("Whole genome (annotated)" if s == "annotated"
+                               else f"Assay background ({len(universe):,} non-MHC methylation genes)" if non_mhc
+                               else f"Assay background (all {len(universe):,} loaded methylation genes)"),
+        help="Whole genome: all annotated human genes. Assay background: only the genes mapped to any SNP of the "
+        "loaded DNA ASM and RNA m6A tables (corrects for the genes the assays can reach); with *Exclude extended "
+        "MHC* on, only genes of the SNPs outside chr6:25–34 Mb.")
+    method = c_method.selectbox("Multiple-testing correction", list(gprof.METHODS), key="cand_exp_gprof_method",
+                                format_func=lambda m: "BH FDR (5%)" if m == "fdr" else "g:SCS (5%)",
+                                help="BH FDR matches the pipeline's correction; g:SCS is g:Profiler's default.")
+    driver_only = c_driver.checkbox(
+        "GO driver terms only", key="cand_exp_gprof_driver",
+        help="Collapses redundant GO hierarchy hits to g:Profiler's highlighted driver terms. Reactome, KEGG and "
+        "WikiPathways terms are always kept (g:Profiler highlights GO terms only).")
+    run = c_run.button("Run enrichment", type="primary", key="cand_exp_gprof_run", width="stretch",
+                       disabled=not genes or not sources)
+
+    background = universe if domain_scope == "custom_annotated" else None
+    # Disk cache key = request hash (incl. the sorted background); the stale check also tracks the Non-MHC toggle,
+    # so flipping it always flags the shown result even when the request itself is unchanged.
+    current_key = (gprof.query_key(genes, sources, domain_scope, background, method) + f"|non_mhc={non_mhc}"
+                   if genes and sources else "")
+    stored = st.session_state.get(GPROF_RESULT_KEY)
+    # "Re-query (ignore cache)" sets this flag (on_click); it applies only to the settings it was shown for
+    refresh = (bool(st.session_state.pop("cand_exp_gprof_refresh_clicked", False)) and bool(stored)
+               and stored["key"] == current_key)
+    if run or refresh:
+        with st.spinner("Querying g:Profiler…" if refresh else "Running g:Profiler enrichment…"):
+            result = gprof.run_gprofiler_enrichment(genes, sources, domain_scope, background, method,
+                                                    cache_dir=GPROF_CACHE_DIR, force_refresh=refresh)
+        stored = {"key": current_key, "result": result, "non_mhc": non_mhc}
+        st.session_state[GPROF_RESULT_KEY] = stored
+    if not stored:
+        st.caption("Choose databases and a background, then press **Run enrichment** (nothing is sent until then; "
+                   "only gene symbols are sent to g:Profiler).")
+        return
+    result = stored["result"]
+    if stored["key"] != current_key:
+        st.caption("Candidate selection, Non-MHC toggle or enrichment settings changed since the last run — click "
+                   "**Run enrichment** to refresh. Showing the previous results.")
+    if not result.ok:
+        st.error(result.error)
+        return
+
+    shown = gprof.filter_enrichment_results(result.terms, driver_only=driver_only)
+    settings = result.settings
+    bg_text = ("whole genome (annotated)" if settings["domain_scope"] == "annotated"
+               else f"{'non-MHC ' if stored.get('non_mhc') else ''}assay background ({settings['n_background']:,} genes)")
+    origin = (f"Loaded from local cache ({result.timestamp})" if result.from_cache
+              else "Live g:Profiler query · saved to cache" + (" (via environment proxy)" if result.via_proxy else ""))
+    count = f"{result.n_terms:,} enriched term{'' if result.n_terms == 1 else 's'}"
+    if driver_only:
+        count += f" ({len(shown):,} after GO driver filter)"
+    c_status, c_refresh = st.columns([5, 1], vertical_alignment="center")
+    c_status.caption(f"**{count}** · {origin} · Background: {bg_text} · "
+                     f"Correction: {'BH FDR' if settings['method'] == 'fdr' else 'g:SCS'} "
+                     f"(p_adj ≤ {settings['threshold']:g}) · {', '.join(settings['sources'])}"
+                     + (f" · g:Profiler {result.version}" if result.version else ""))
+    if result.from_cache:
+        c_refresh.button("Re-query (ignore cache)", key="cand_exp_gprof_refresh", width="stretch",
+                         on_click=lambda: st.session_state.update(cand_exp_gprof_refresh_clicked=True),
+                         disabled=stored["key"] != current_key)
+    if result.unrecognized:
+        st.caption(f"{len(result.unrecognized):,} input gene{'s' if len(result.unrecognized) != 1 else ''} not "
+                   f"recognised by g:Profiler: {', '.join(result.unrecognized[:15])}"
+                   + (" …" if len(result.unrecognized) > 15 else ""))
+
+    c_x, c_top, c_fmt = st.columns([1.6, 1.6, 1], vertical_alignment="bottom")
+    x_mode = c_x.radio("X-axis", list(gprof.X_MODES), format_func=gprof.X_MODES.get, key="cand_exp_gprof_x",
+                       horizontal=True)
+    top_n = c_top.slider("Max terms", 5, 40, key="cand_exp_gprof_top_n")
+    fmt = c_fmt.selectbox("Image export", ["png", "svg"], format_func=str.upper, key="cand_exp_gprof_export",
+                          help="Format of the camera button in the chart toolbar.")
+    fig = gprof.build_enrichment_dotplot(shown, x_mode, top_n, settings["threshold"])
+    st.plotly_chart(fig, width="stretch", key="cand_exp_gprof_chart",
+                    config={"toImageButtonOptions": {"format": fmt, "filename": "candidate_enrichment_dotplot",
+                                                     "scale": 2}})
+    if len(shown):
+        st.caption("Dot size = overlapping candidate genes; color and symbol = database. "
+                   + ("Dotted line = significance threshold." if x_mode == "neg_log10_p" else
+                      "Gene ratio = overlapping genes / query genes annotated in that database."))
+        table = pd.DataFrame({
+            "Source": shown["source"], "Term ID": shown["term_id"], "Term Name": shown["term_name"],
+            "p_adj": shown["p_value"], "Overlap": shown["overlap_label"], "Gene Ratio": shown["gene_ratio"],
+            "GO Driver": shown.apply(gprof_go_driver, axis=1), "Matching Candidate Genes": shown["genes_display"],
+        })
+        st.dataframe(table, hide_index=True, width="stretch", height=min(420, 38 + 35 * len(table)),
+                     column_config={"p_adj": st.column_config.NumberColumn(format="%.2e"),
+                                    "Gene Ratio": st.column_config.NumberColumn(format="percent"),
+                                    "Overlap": st.column_config.TextColumn(help="Overlapping genes / term size")})
+        export = shown.drop(columns=["genes"]).rename(columns={"p_value": "p_adj", "highlighted": "go_driver"})
+        st.download_button("⬇️ Download Enriched Terms (.tsv)", export.to_csv(sep="\t", index=False).encode("utf-8"),
+                           file_name="candidate_enrichment_terms.tsv", mime="text/tab-separated-values",
+                           key="cand_exp_gprof_download")
 
 
 @st.cache_data(show_spinner=False, max_entries=128)
@@ -668,7 +1165,7 @@ def snp_effect_inspector(view: pd.DataFrame, key: str, other_snps: set, other_tr
         return label + (f" · ⇄ also in {other_track} methylation" if snp in other_snps else "")
 
     snp = st.selectbox(
-        "SNP to inspect", options, index=None, key=select_key, format_func=option_label,
+        "SNP to inspect", options, index=None, key=select_key, persist_state="page", format_func=option_label,
         placeholder=f"Choose one of the {len(options):,} SNPs matching the filters…",
         help=f"Ordered like the table. ⇄ = the SNP is also BH-significant in the {other_track} methylation track.",
     )
@@ -676,14 +1173,14 @@ def snp_effect_inspector(view: pd.DataFrame, key: str, other_snps: set, other_tr
         return
 
     col_flip, col_all, col_scale = st.columns([1, 1.4, 1.6])
-    flip = col_flip.toggle("Flip reference allele", key=f"{key}_effect_flip",
+    flip = col_flip.toggle("Flip reference allele", key=f"{key}_effect_flip", persist_state="page",
                            help="Report effects for the other allele (BETA → −BETA, OR → 1/OR).")
     include_all = col_all.toggle(
-        "Include traits where it is not BH-significant", key=f"{key}_effect_all_traits",
+        "Include traits where it is not BH-significant", key=f"{key}_effect_all_traits", persist_state="page",
         help="Also show every other trait with BH-significant SNPs in this run. The first use reads those "
         "traits' GWAS files once (large files can take a few minutes); later views are instant.",
     )
-    scale = col_scale.radio("Plot", EFFECT_SCALES, key=f"{key}_effect_scale", horizontal=True)
+    scale = col_scale.radio("Plot", EFFECT_SCALES, key=f"{key}_effect_scale", persist_state="page", horizontal=True)
 
     significant = list(ordered.set_index("SNP").at[snp, "TRAIT_LIST"])
     traits = sorted(set(all_traits) | set(significant)) if include_all else significant
@@ -966,6 +1463,82 @@ def rg_forest(view: pd.DataFrame, target: str, alpha: float) -> go.Figure:
     )
     return fig
 
+def rg_h2_map() -> dict:
+    """{trait: (observed-scale h2, SE)} from the Heritability view's LDSC logs (results/ldsc_h2/)."""
+    h2 = load_h2_results(h2_signature())
+    return {t: (v, se) for t, v, se in zip(h2["Trait"], h2["h2 (observed)"], h2["SE (observed)"]) if pd.notna(v)}
+
+
+def rg_network_section(view: pd.DataFrame, traits: list, alpha: float) -> None:
+    """Network Graph mode: controls (keys rg_net_*), the network figure, a summary line and the edge table."""
+    c_sig, c_thr, c_rg, c_sign = st.columns([1.1, 0.9, 1.5, 1.1])
+    significance = RG_NET_SIGNIFICANCE[c_sig.selectbox("Significance", list(RG_NET_SIGNIFICANCE), key="rg_net_significance", persist_state="page")]
+    threshold = c_thr.number_input(
+        "Threshold", min_value=0.0001, max_value=1.0, value=float(alpha), step=0.01, format="%.4g",
+        key="rg_net_alpha", persist_state="page", disabled=significance == "all",
+        help="Edges need FDR (or P) below this value. Default: the pipeline's fdr_alpha.",
+    )
+    min_abs_rg = c_rg.slider("Minimum |rg|", 0.0, 1.0, 0.20, 0.05, key="rg_net_min_abs", persist_state="page")
+    sign = RG_NET_SIGNS[c_sign.selectbox("Edge sign", list(RG_NET_SIGNS), key="rg_net_sign", persist_state="page")]
+    c_layout, c_color, c_hide, c_labels = st.columns([1.1, 0.9, 1.5, 1.1], vertical_alignment="bottom")
+    layout = RG_NET_LAYOUTS[c_layout.radio("Layout", list(RG_NET_LAYOUTS), horizontal=True, key="rg_net_layout", persist_state="page")]
+    color_label = c_color.selectbox("Node color", list(RG_NET_COLORS), key="rg_net_color", persist_state="page")
+    hide_isolated = c_hide.checkbox("Hide isolated traits", value=True, key="rg_net_hide_isolated", persist_state="page")
+    edge_labels = c_labels.checkbox("Show rg labels on edges", value=False, key="rg_net_edge_labels", persist_state="page")
+
+    net = build_rg_network(view, traits, rg_h2_map(), significance, float(threshold), min_abs_rg, sign, hide_isolated)
+    color_by = RG_NET_COLORS[color_label]
+    notes = []
+    if color_by == "h2" and net.n_with_h2 == 0:
+        color_by = "cluster"
+        notes.append("No h² results for these traits, so nodes are colored by cluster.")
+    if not net.edges:
+        st.info("No trait pair passes the current filters. Loosen the significance filter, lower the minimum "
+                "|rg| or include both signs.")
+    else:
+        st.plotly_chart(build_rg_network_figure(net, layout, color_by, edge_labels), key="rg_network")
+
+    counts = net.counts()
+    strongest = net.strongest_edge()
+    st.markdown(
+        f"**{counts['traits']}** traits · **{counts['edges']}** edges "
+        f"(**{counts['positive']}** positive, **{counts['negative']}** negative)"
+        + (f" · strongest: **{strongest.a} ↔ {strongest.b}** (rg {strongest.rg:.2f})" if strongest else "")
+    )
+    if net.hidden:
+        notes.append(f"{len(net.hidden)} isolated trait(s) hidden: {', '.join(net.hidden)}.")
+    if net.nodes and net.n_with_h2 == 0:
+        notes.append("Node size is uniform: no h² results in `results/ldsc_h2/` for these traits "
+                     "(run them in the **Heritability (h²)** view of Step 5).")
+    elif net.nodes and net.n_with_h2 < len(net.nodes):
+        notes.append(f"Node size = observed-scale h² (Heritability (h²) view); {len(net.nodes) - net.n_with_h2} trait(s) "
+                     "without a positive h² are drawn small (hover: \"h² not run\").")
+    elif net.nodes:
+        notes.append("Node size = observed-scale h² from the Heritability (h²) view.")
+    st.caption(
+        "Red = positive rg, blue = negative rg (as in the matrix); edge width grows with |rg|. Hover an edge's "
+        "midpoint for its statistics. Force-directed layout pulls strongly correlated traits together; clusters "
+        "group traits linked by strong shown edges (either sign). " + " ".join(notes)
+    )
+
+    edges = pd.DataFrame(
+        [(e.a, e.b, e.rg, e.se, e.p, e.fdr) for e in net.edges],
+        columns=["Trait 1", "Trait 2", "rg", "SE", "P-value", "FDR"],
+    )
+    edges = edges.reindex(edges["rg"].abs().sort_values(ascending=False).index)
+    with st.expander(f"Filtered edge table ({len(edges)})"):
+        st.dataframe(edges, hide_index=True, width="stretch", column_config={
+            "rg": st.column_config.NumberColumn(format="%.3f"),
+            "SE": st.column_config.NumberColumn(format="%.3f"),
+            "P-value": st.column_config.NumberColumn(format="%.2e"),
+            "FDR": st.column_config.NumberColumn("FDR (BH)", format="%.2e"),
+        })
+        st.download_button(
+            "⬇️ Export edges (TSV)", edges.to_csv(sep="\t", index=False, na_rep="NA").encode("utf-8"),
+            file_name="genetic_correlation_network_edges.tsv", mime="text/tab-separated-values",
+            key="rg_net_download",
+        )
+
 
 def rg_run_pairs(run: dict) -> list:
     """Trait pairs of an rg run, from the `rg=` Snakemake config it was launched with."""
@@ -1005,7 +1578,7 @@ def rg_monitor() -> None:
         )
         if stems:
             stem = st.selectbox(
-                "Log viewer", stems, format_func=lambda s: s.replace(PAIR_SEP, " × "), key="rg_log_pair"
+                "Log viewer", stems, format_func=lambda s: s.replace(PAIR_SEP, " × "), key="rg_log_pair", persist_state="page"
             )
             live_log = RG_STDOUT_DIR / f"{stem}.log"
             log_path = live_log if live_log.exists() else RG_DIR / f"{stem}.log"
@@ -1091,7 +1664,7 @@ def h2_monitor() -> None:
     ):
         st.dataframe(pd.DataFrame({"Trait": traits, "Status": states}), hide_index=True)
         if traits:
-            trait = st.selectbox("Log viewer", traits, key="h2_log_trait")
+            trait = st.selectbox("Log viewer", traits, key="h2_log_trait", persist_state="page")
             live_log = H2_STDOUT_DIR / f"{trait}.log"
             log_path = live_log if live_log.exists() else H2_DIR / f"{trait}.log"
             st.caption(f"`{log_path.relative_to(ROOT).as_posix()}`")
@@ -1321,46 +1894,64 @@ def inject_styles() -> None:
         [class*="st-key-cancel_run_"] button:hover {{ filter: brightness(0.92); color: #ffffff; border-color: {DANGER}; }}
         [class*="st-key-next_step_"][class*="_stage"] button {{ background: {accent}; border-color: {accent}; color: #ffffff; }}
         [class*="st-key-next_step_"][class*="_stage"] button:hover {{ filter: brightness(0.92); color: #ffffff; }}
+
+        /* g:Profiler "Database guide" popover body: compact text so table + notes fit without inner scrolling */
+        .st-key-cand_exp_gprof_guide_body [data-testid="stMarkdownContainer"] {{ font-size: 0.8rem; line-height: 1.3; }}
+        .st-key-cand_exp_gprof_guide_body th, .st-key-cand_exp_gprof_guide_body td {{ padding: 0.2rem 0.5rem; }}
+        .st-key-cand_exp_gprof_guide_body li {{ margin: 0 0 0.15rem 0; }}
         </style>"""
     )
 
 
-def go_to_tab(label: str) -> None:
-    """on_click callback: select a main tab (runs before the rerun, so st.tabs picks it up)."""
+def go_to_tab(label: str, view: str = None) -> None:
+    """on_click callback: select a main tab and optionally its view pill (runs before the rerun, so
+    st.tabs and the pill selector pick them up)."""
     st.session_state[MAIN_TAB_KEY] = label
+    if view is not None and label in VIEW_KEYS:
+        st.session_state[VIEW_KEYS[label]] = view
 
 
-def tab_step(tab: str) -> int:
-    return next(step for step, _, _, tabs in ROADMAP if tab in tabs)
+def restore_tab_state() -> None:
+    """Before st.tabs: map a tab label persisted by an older version (emoji labels or the 8-tab scheme) to
+    the current tab, and preselect the matching view pill (e.g. '4 · Genetic Correlations (rg)')."""
+    label = st.session_state.get(MAIN_TAB_KEY, TAB_PIPELINE)
+    if label not in MAIN_TABS:
+        tab, view = nav.resolve_tab(label)
+        go_to_tab(tab, view)
 
 
-def tab_name(tab: str) -> str:
-    """'2 · 🔬 RNA Methylation' -> 'RNA Methylation'."""
-    return tab.split(" ", 3)[-1]
+def step_header(tab: str, purpose: str = None) -> None:
+    st.markdown(f"##### {nav.step_header_text(tab)}")
+    if purpose:
+        st.caption(purpose)
 
 
-def step_header(tab: str, purpose: str) -> None:
-    name = TAB_HTML_NAMES.get(tab, tab_name(tab))
-    st.markdown(f"##### Step {tab_step(tab)} of {len(ROADMAP)} · {name}", unsafe_allow_html=True)
-    st.caption(purpose)
+def view_selector(tab: str) -> str:
+    """Single-select pill row of a multi-view tab; returns the active view, never None.
+    `required=True` blocks deselection in the browser; nav.valid_view also repairs a None or stale value
+    in session state (falls back to the last valid view, then the default) before the widget is drawn."""
+    key, views = VIEW_KEYS[tab], TAB_VIEWS[tab]
+    last_key = f"_{key}_last"
+    view = nav.valid_view(st.session_state.get(key), st.session_state.get(last_key), views)
+    st.session_state[key] = view
+    st.session_state[last_key] = view
+    st.segmented_control(f"{nav.tab_name(tab)} view", views, key=key, required=True,
+                         label_visibility="collapsed")
+    return view
 
 
-def next_step_footer(tab: str, text: str) -> None:
-    """Bottom prompt: continue to the next tab of the same stage and/or jump to the next stage."""
-    step = tab_step(tab)
-    stage_tabs = ROADMAP[step - 1][3]
-    pos = stage_tabs.index(tab)
-    within = stage_tabs[pos + 1] if pos + 1 < len(stage_tabs) else None
-    next_stage = ROADMAP[step] if step < len(ROADMAP) else None
-    key = f"next_step_{MAIN_TABS.index(tab)}"
+def next_step_footer(tab: str, text: str, view: str = None) -> None:
+    """Bottom prompt: continue to the next view of the same tab and/or jump to the next roadmap step."""
+    within, next_stage = nav.next_targets(tab, view)
+    key = f"next_step_{nav.tab_step(tab)}" + (f"_{TAB_VIEWS[tab].index(view)}" if view else "")
 
     st.divider()
     col_text, col_within, col_stage = st.columns([3, 2, 2], vertical_alignment="center")
     col_text.markdown(f"**Next step:** {text}")
     if within:
         col_within.button(
-            f"Continue: {tab_name(within)} →", key=f"{key}_within", width="stretch",
-            on_click=go_to_tab, args=(within,),
+            f"Continue: {within} →", key=f"{key}_within", width="stretch",
+            on_click=go_to_tab, args=(tab, within),
         )
     if next_stage:
         col_stage.button(
@@ -1411,8 +2002,16 @@ def roadmap_statuses(traits: list) -> dict:
     )
     statuses[2] = (stage_status(dna + rna, 2 * n), f"DNA {dna}/{n} · RNA {rna}/{n} · Multi-omics: {multi}")
 
+    # Candidate Explorer: no output file; its current selection (handoff, rewritten by the tab on every run)
+    selection = st.session_state.get(CANDIDATE_SELECTION_KEY) or {}
+    if not (DNA_TABLE.exists() or RNA_TABLE.exists()):
+        statuses[3] = ("not_started", "No methylation results yet")
+    else:
+        n_snps, n_genes = len(selection.get("snps", [])), len(selection.get("genes", []))
+        statuses[3] = ("ready" if n_snps else "partial", f"{n_snps:,} SNPs · {n_genes:,} genes selected")
+
     munged = sum(has(MUNGED_DIR / f"{t}.sumstats.gz") for t in traits)
-    statuses[3] = (stage_status(munged, n), f"{munged}/{n} traits munged")
+    statuses[4] = (stage_status(munged, n), f"{munged}/{n} traits munged")
 
     h2_sig, rg_sig = h2_signature(), rg_signature()
     h2_done = 0
@@ -1422,7 +2021,7 @@ def roadmap_statuses(traits: list) -> dict:
         h2_done = int(h2_ok["Trait"].isin(traits).sum())
     pairs = rg_pairs(traits, None) if n >= 2 else []
     rg_done = len(rg_view(load_rg_results(rg_sig), pairs)) if pairs and rg_sig else 0
-    statuses[4] = (
+    statuses[5] = (
         stage_status(h2_done + rg_done, n + len(pairs)),
         f"h² {h2_done}/{n} traits · r<sub>g</sub> {rg_done}/{len(pairs)} pairs",
     )
@@ -1430,18 +2029,18 @@ def roadmap_statuses(traits: list) -> dict:
 
 
 def render_roadmap(statuses: dict) -> None:
-    """Horizontal 1 → 2 → 3 → 4 stepper. Each compact card (title + status on one row, metric line
+    """Horizontal 1 → 2 → 3 → 4 → 5 stepper. Each compact card (title + status on one row, metric line
     below) is a click target: its native st.button is stretched over it by CSS (inject_styles), so it
     stays keyboard-focusable and needs no JavaScript. Navigation is never blocked."""
     active = st.session_state.get(MAIN_TAB_KEY, TAB_PIPELINE)
     with st.container(key="roadmap_row"):
-        cols = st.columns([1, 0.06, 1, 0.06, 1, 0.06, 1], gap="small")
-    for i, (step, title, first_tab, stage_tabs) in enumerate(ROADMAP):
+        cols = st.columns([1, 0.06] * (len(ROADMAP) - 1) + [1], gap="small")
+    for i, (step, title, first_tab) in enumerate(ROADMAP):
         if i:
             cols[2 * i - 1].markdown("<div class='roadmap-arrow'>→</div>", unsafe_allow_html=True)
         status, detail = statuses[step]
         label, icon, color = STAGE_BADGES[status]
-        current = active in stage_tabs
+        current = active == first_tab
         with cols[2 * i].container(border=True, key=f"roadmap_step_{step}" + ("_current" if current else "")):
             with st.container(horizontal=True, vertical_alignment="center", horizontal_alignment="distribute",
                               gap="small"):
@@ -1546,10 +2145,13 @@ effect_universe = tuple(sorted(dna_snps | rna_snps))
 effect_traits = sorted({t for df in effect_tables for traits in df["TRAIT_LIST"] for t in traits})
 
 # Stateful tabs (on_change="rerun") so the roadmap and "Next step" buttons can select a tab through
-# st.session_state[MAIN_TAB_KEY]. Content is NOT gated on `.open`: every tab renders on each run, so
-# cross-tab values (engine, cores, RNA source), keyed widget state and job-status fragments persist.
+# st.session_state[MAIN_TAB_KEY]. Main tab content is NOT gated on `.open`: every main tab renders on
+# each run, so cross-tab values (engine, cores, trait selection) and job-status fragments persist. Inside
+# Steps 2 and 5 only the view chosen in the pill selector renders (if / elif below); widgets of those
+# views use persist_state="page", so their values survive while another view is shown.
+restore_tab_state()
 main_tabs = st.tabs(MAIN_TABS, key=MAIN_TAB_KEY, on_change="rerun")
-tab_pipeline, tab_dna, tab_rna, tab_multi, tab_munge, tab_h2, tab_rg = main_tabs
+tab_pipeline, tab_methylation, tab_candidate, tab_munge, tab_ldsc = main_tabs
 
 # Run status strip: st.tabs draws its pill bar and panels as one element, so the strip goes at the
 # top of the active tab's panel (`.open`), i.e. below the pills and above the content. One instance
@@ -1580,9 +2182,10 @@ with tab_pipeline:
             rna_source_label = st.session_state["rna_gene_source"]
             run_extra_config.append(f"rna_gene_source={RNA_GENE_SOURCES[rna_source_label]}")
             col_src, col_link = st.columns([4, 1], vertical_alignment="center")
-            col_src.caption(f"RNA gene annotation source: **{rna_source_label}** (configure in Step 2 · RNA Methylation)")
+            col_src.caption(f"RNA gene annotation source: **{rna_source_label}** "
+                            f"(configure in Step 2 · DNA / RNA Methylation → {VIEW_RNA})")
             col_link.button("Change →", key="pipeline_rna_source_link", type="tertiary",
-                            on_click=go_to_tab, args=(TAB_RNA,))
+                            on_click=go_to_tab, args=(TAB_METHYLATION, VIEW_RNA))
 
         engine_label = st.radio(
             "Execution engine",
@@ -1620,8 +2223,9 @@ with tab_pipeline:
 
     next_step_footer(TAB_PIPELINE, "explore the DNA and RNA methylation overlap of the selected traits.")
 
-with tab_dna:
-    step_header(TAB_DNA, 'DNA ASM tag SNPs and LD proxies → CpG genes (TSS ≤ 5 kb) vs. GTEx brain eQTL genes, plus the SNP Effect & Direction Inspector.')
+# ---- Step 2 views (rendered lazily: only the pill-selected one runs) ----
+def dna_methylation_view() -> None:
+    st.caption('DNA ASM tag SNPs and LD proxies → CpG genes (TSS ≤ 5 kb) vs. GTEx brain eQTL genes, plus the SNP Effect & Direction Inspector.')
     dna_df = table_or_none(DNA_TABLE)
     if dna_df is None:
         missing_results("DNA", "DNA Methylation Only")
@@ -1630,8 +2234,9 @@ with tab_dna:
         with col_filters:
             dna_view = trait_sharing_filter(dna_df, "dna")
         with col_search:
-            concordant_only = st.toggle("Only show concordant genes (CpG gene == GTEx brain eQTL)", key="dna_concordant")
-            dna_query = st.text_input("Search rsID / gene / CpG", key="dna_search")
+            concordant_only = st.toggle("Only show concordant genes (CpG gene == GTEx brain eQTL)", key="dna_concordant",
+                                        persist_state="page")
+            dna_query = st.text_input("Search rsID / gene / CpG", key="dna_search", persist_state="page")
         if concordant_only:
             dna_view = dna_view[dna_view["CONCORDANT"]]
         dna_view = search_filter(
@@ -1660,16 +2265,21 @@ with tab_dna:
                 ["SNP", "TRAITS_PRESENT", "CONCORDANT", "CONCORDANT_GENES", "CPG_GENES_5KB",
                  "GTEX_BRAIN_GENES", "MIN_FDR_BH"],
             )
+        with st.container(border=True):
+            chr_track_section(dna_view, "dna")
         snp_effect_inspector(dna_view, "dna", rna_snps, "RNA", effect_universe, effect_traits, gwas_files)
 
-    next_step_footer(TAB_DNA, 'check the RNA m6A track, or move on to LDSC munging once the overlap results look right.')
+    next_step_footer(TAB_METHYLATION, 'check the RNA m6A track, or move on to the Candidate Explorer once the overlap '
+                     'results look right.', VIEW_DNA)
 
-with tab_rna:
-    step_header(TAB_RNA, 'RNA m6A SNPs → the genes they fall inside (annotation source below), plus the SNP Effect & Direction Inspector.')
+
+def rna_methylation_view() -> None:
+    st.caption('RNA m6A SNPs → the genes they fall inside (annotation source below), plus the SNP Effect & Direction Inspector.')
     st.selectbox(
         "RNA gene annotation source",
         list(RNA_GENE_SOURCES),
         key="rna_gene_source",
+        persist_state="page",   # read by the Pipeline tab while this view is hidden
         width=480,
         help="Database used to find the genes each BH-significant RNA m6A SNP falls inside (hg19/GRCh37). "
         "Each source keeps its own cache; switching re-runs only the gene annotation and the RNA summary.",
@@ -1686,7 +2296,7 @@ with tab_rna:
         with col_filters:
             rna_view = trait_sharing_filter(rna_df, "rna")
         with col_search:
-            rna_query = st.text_input("Search rsID / gene", key="rna_search")
+            rna_query = st.text_input("Search rsID / gene", key="rna_search", persist_state="page")
         rna_view = search_filter(rna_view, rna_query, ["SNP", "GENES"])
 
         st.metric("SNPs shown", f"{len(rna_view):,}", f"of {len(rna_df):,}", delta_color="off")
@@ -1706,12 +2316,16 @@ with tab_rna:
                 {"Genes containing the SNP": rna_view["GENES"]},
                 ["SNP", "GENES", "TRAITS_PRESENT", "MIN_FDR_BH"],
             )
+        with st.container(border=True):
+            chr_track_section(rna_view, "rna")
         snp_effect_inspector(rna_view, "rna", dna_snps, "DNA", effect_universe, effect_traits, gwas_files)
 
-    next_step_footer(TAB_RNA, 'compare the SNPs shared by both tracks, or move on to LDSC munging.')
+    next_step_footer(TAB_METHYLATION, 'compare the SNPs shared by both tracks, or move on to the Candidate Explorer.',
+                     VIEW_RNA)
 
-with tab_multi:
-    step_header(TAB_MULTI, 'SNPs BH-significant in both the DNA and the RNA methylation track.')
+
+def multiomics_overlap_view() -> None:
+    st.caption('SNPs BH-significant in both the DNA and the RNA methylation track.')
     if not (DNA_TABLE.exists() and RNA_TABLE.exists()):
         st.info("Both DNA and RNA results are needed. Run the pipeline with **Both (DNA + RNA)**.")
     else:
@@ -1727,7 +2341,7 @@ with tab_multi:
             with col_filters:
                 multi_view = trait_sharing_filter(multi_df, "multi")
             with col_search:
-                multi_query = st.text_input("Search rsID / gene", key="multi_search")
+                multi_query = st.text_input("Search rsID / gene", key="multi_search", persist_state="page")
             multi_view = search_filter(
                 multi_view, multi_query, ["SNP", "CONCORDANT_GENES", "CPG_GENES_5KB", "GTEX_BRAIN_GENES"]
             )
@@ -1756,7 +2370,29 @@ with tab_multi:
                      "GTEX_BRAIN_GENES", "MIN_FDR_BH_DNA", "MIN_FDR_BH_RNA"],
                 )
 
-    next_step_footer(TAB_MULTI, "munge the selected traits' summary statistics for LDSC.")
+    next_step_footer(TAB_METHYLATION, "narrow the loaded SNPs to candidate loci and genes in the Candidate Explorer.",
+                     VIEW_MULTI)
+
+
+with tab_methylation:
+    step_header(TAB_METHYLATION)
+    methylation_view = view_selector(TAB_METHYLATION)
+    if methylation_view == VIEW_DNA:
+        dna_methylation_view()
+    elif methylation_view == VIEW_RNA:
+        rna_methylation_view()
+    elif methylation_view == VIEW_MULTI:
+        multiomics_overlap_view()
+
+with tab_candidate:
+    step_header(TAB_CANDIDATE, "Narrow the loaded DNA / RNA methylation SNPs by trait sharing and rsID / gene "
+                "search (no weights or scores); the evidence columns are informational. The current selection is "
+                "kept for downstream analyses.")
+    if dna_table is None and rna_table is None:
+        st.info("No DNA or RNA methylation results yet. Run the pipeline from Step 1 · Pipeline.")
+    else:
+        candidate_explorer_section()
+    next_step_footer(TAB_CANDIDATE, "munge the selected traits' summary statistics for LDSC.")
 
 with tab_munge:
     step_header(TAB_MUNGE, 'Harmonize raw GWAS for LDSC: sample size per trait (manual N override) and per-trait job status.')
@@ -1917,8 +2553,9 @@ with tab_munge:
 
     next_step_footer(TAB_MUNGE, 'estimate SNP heritability and genetic correlations from the munged files.')
 
-with tab_rg:
-    step_header(TAB_RG, 'Pairwise genetic correlations between munged traits with LDSC `--rg`, with per-pair job status.')
+# ---- Step 5 views (rendered lazily: only the pill-selected one runs) ----
+def genetic_correlation_view() -> None:
+    st.caption('Pairwise genetic correlations between munged traits with LDSC `--rg`, with per-pair job status.')
     ldsc_cfg = config.get("ldsc") or {}
     rg_script_rel = ldsc_cfg.get("ldsc_script", "../ldsc/ldsc.py")
     ld_ref_dirs = {ldsc_cfg.get("ld_ref_chr", "data/reference/LDscores/"), ldsc_cfg.get("w_ld_chr", "data/reference/LDscores/")}
@@ -1940,7 +2577,7 @@ with tab_rg:
 
     rg_inventory = munged_inventory(munged_signature())
     if rg_inventory.empty:
-        st.info("No munged sumstats in `results/munged/` yet. Munge traits in **Step 3 · Munge Sumstats** first.")
+        st.info("No munged sumstats in `results/munged/` yet. Munge traits in **Step 4 · Munge Sumstats** first.")
     else:
         rg_inventory["Raw GWAS"] = rg_inventory["Trait"].isin(gwas_files)
         rg_choices = rg_inventory.loc[rg_inventory["Raw GWAS"], "Trait"].tolist()
@@ -1970,14 +2607,17 @@ with tab_rg:
                 },
             )
 
-        rg_mode = st.radio("Analysis Mode", RG_MODES, horizontal=True, key="rg_mode")
+        rg_mode = st.radio("Analysis Mode", RG_MODES, horizontal=True, key="rg_mode", persist_state="page")
         hub_mode = rg_mode == RG_MODES[1]
+        net_mode = rg_mode == RG_MODES[2]   # Network Graph: same trait selection and pairs as the matrix
         if hub_mode:
-            rg_target = st.selectbox("Primary / Target trait", rg_choices, key="rg_target", format_func=rg_label)
+            rg_target = st.selectbox("Primary / Target trait", rg_choices, key="rg_target", format_func=rg_label,
+                                     persist_state="page")
             panel_choices = [t for t in rg_choices if t != rg_target]
             keep_valid("rg_panel", panel_choices)
             rg_traits = st.multiselect(
-                "Comparison panel", panel_choices, key="rg_panel", format_func=rg_label, placeholder="Choose traits"
+                "Comparison panel", panel_choices, key="rg_panel", format_func=rg_label, placeholder="Choose traits",
+                persist_state="page",
             )
         else:
             rg_target = None
@@ -1992,7 +2632,8 @@ with tab_rg:
                 on_click=lambda: st.session_state.update(rg_matrix_traits=[]),
             )
             rg_traits = st.multiselect(
-                "Traits (N ≥ 2)", rg_choices, key="rg_matrix_traits", format_func=rg_label, placeholder="Choose traits"
+                "Traits (N ≥ 2)", rg_choices, key="rg_matrix_traits", format_func=rg_label, placeholder="Choose traits",
+                persist_state="page",
             )
 
         selected_pairs = rg_pairs(rg_traits, rg_target)
@@ -2003,7 +2644,7 @@ with tab_rg:
         m2.metric("Already computed", n_computed)
         m3.metric("To run", len(selected_pairs) - n_computed)
 
-        rerun_pairs = st.checkbox("Re-run already computed pairs", key="rg_rerun")
+        rerun_pairs = st.checkbox("Re-run already computed pairs", key="rg_rerun", persist_state="page")
         rg_blocked = (
             run_active
             or not selected_pairs
@@ -2058,6 +2699,8 @@ with tab_rg:
                 st.warning("No pair of this selection has an estimated rg; see the Note column.")
             elif hub_mode:
                 st.plotly_chart(rg_forest(rg_results, rg_target, fdr_alpha), key="rg_forest")
+            elif net_mode:
+                rg_network_section(rg_results, rg_traits, fdr_alpha)
             else:
                 st.plotly_chart(rg_heatmap(rg_results, rg_traits, fdr_alpha), key="rg_heatmap")
 
@@ -2082,10 +2725,12 @@ with tab_rg:
                 key="rg_download",
             )
 
-    next_step_footer(TAB_RG, 'this is the last step of the roadmap. Go back to Step 1 to select other traits or launch new runs.')
+    next_step_footer(TAB_LDSC, 'this is the last step of the roadmap. Go back to Step 1 to select other traits or '
+                     'launch new runs.', VIEW_RG)
 
-with tab_h2:
-    step_header(TAB_H2, 'SNP heritability per munged trait with LDSC `--h2` (observed or liability scale), with per-trait job status.')
+
+def heritability_view() -> None:
+    st.caption('SNP heritability per munged trait with LDSC `--h2` (observed or liability scale), with per-trait job status.')
     ldsc_cfg = config.get("ldsc") or {}
     h2_defaults = config.get("h2") or {}
     h2_script_rel = ldsc_cfg.get("ldsc_script", "../ldsc/ldsc.py")
@@ -2107,7 +2752,7 @@ with tab_h2:
     h2_traits = []
     h2_problems = {}
     if h2_inventory.empty:
-        st.info("No munged sumstats in `results/munged/` yet. Munge traits in **Step 3 · Munge Sumstats** first.")
+        st.info("No munged sumstats in `results/munged/` yet. Munge traits in **Step 4 · Munge Sumstats** first.")
     else:
         h2_choices = h2_inventory.loc[h2_inventory["Trait"].isin(gwas_files), "Trait"].tolist()
         if "h2_traits" in st.session_state:
@@ -2122,12 +2767,12 @@ with tab_h2:
             on_click=lambda: st.session_state.update(h2_traits=[]),
         )
         h2_traits = st.multiselect(
-            "Traits", h2_choices, key="h2_traits", placeholder="Choose traits",
+            "Traits", h2_choices, key="h2_traits", placeholder="Choose traits", persist_state="page",
             help="Munged traits whose raw GWAS file is still in the raw data folder.",
         )
 
         # ---- Liability scale: per-trait prevalences (co-dependent, strictly in (0, 1)) ----
-        liability = st.toggle("Liability scale (case-control traits)", key="h2_liability")
+        liability = st.toggle("Liability scale (case-control traits)", key="h2_liability", persist_state="page")
         h2_prevalence = {t: {"pop_prev": "", "samp_prev": ""} for t in h2_traits}
         if liability and h2_traits:
             st.info(
@@ -2141,6 +2786,8 @@ with tab_h2:
             )
             n_sources = {t: munge_n_source(MUNGED_DIR / f"{t}.log") for t in h2_traits}
             prevalence_defaults = h2_defaults.get("prevalence") or {}
+            # st.data_editor has no persist_state: keep the entered values, so they survive switching views
+            prev_entered = st.session_state.setdefault("h2_prev_values", {})
             prev_rows = []
             for t in h2_traits:
                 default = prevalence_defaults.get(t) or {}
@@ -2148,11 +2795,15 @@ with tab_h2:
                 samp_default = default.get("samp_prev")
                 if samp_default in (None, "") and kind == "effective":
                     samp_default = 0.5
+                pop_value = None if default.get("pop_prev") in (None, "") else float(default["pop_prev"])
+                samp_value = None if samp_default in (None, "") else float(samp_default)
+                if t in prev_entered:
+                    pop_value, samp_value = prev_entered[t]
                 prev_rows.append({
                     "Trait": t,
                     "N at munge": f"{detail} ({kind.replace('_', ' ')})",
-                    "Pop prev (K)": None if default.get("pop_prev") in (None, "") else float(default["pop_prev"]),
-                    "Samp prev (P)": None if samp_default in (None, "") else float(samp_default),
+                    "Pop prev (K)": pop_value,
+                    "Samp prev (P)": samp_value,
                 })
             prev_edited = st.data_editor(
                 pd.DataFrame(prev_rows, columns=["Trait", "N at munge", "Pop prev (K)", "Samp prev (P)"]),
@@ -2173,6 +2824,7 @@ with tab_h2:
                 t = row["Trait"]
                 pop = None if pd.isna(row["Pop prev (K)"]) else float(row["Pop prev (K)"])
                 samp = None if pd.isna(row["Samp prev (P)"]) else float(row["Samp prev (P)"])
+                prev_entered[t] = (pop, samp)
                 try:
                     validate_prevalence(pop, samp)
                 except ValueError as exc:
@@ -2205,7 +2857,7 @@ with tab_h2:
         # ---- Advanced options: LD reference (display) & intercept constraint ----
         with st.expander("⚙️ Advanced options"):
             st.markdown(f"**LD reference** · `--ref-ld-chr {h2_ld_ref}` · `--w-ld-chr {h2_w_ld}`")
-            st.caption("Set in `config.yaml` (`ldsc.ld_ref_chr` / `ldsc.w_ld_chr`); shared with the Genetic Correlation tab.")
+            st.caption("Set in `config.yaml` (`ldsc.ld_ref_chr` / `ldsc.w_ld_chr`); shared with the Genetic Correlations (rg) view.")
             intercept_default = h2_defaults.get("intercept_h2")
             if intercept_default in (None, ""):
                 default_mode = 0
@@ -2213,7 +2865,7 @@ with tab_h2:
                 default_mode = 1 if float(intercept_default) == 1.0 else 2
             intercept_mode = st.radio(
                 "LD Score regression intercept", H2_INTERCEPT_MODES, index=default_mode, horizontal=True,
-                key="h2_intercept_mode",
+                key="h2_intercept_mode", persist_state="page",
                 help="Free: estimated (two-step estimator, χ² cutoff 30). Constrained to 1: assumes no confounding "
                 "or sample overlap (smaller SE, biased if inflation is not polygenic). Fixed value: --intercept-h2.",
             )
@@ -2224,7 +2876,7 @@ with tab_h2:
                 h2_intercept = st.number_input(
                     "Intercept value (--intercept-h2)", min_value=0.0001,
                     value=float(intercept_default) if default_mode == 2 else 1.0, step=0.01, format="%.4f",
-                    key="h2_intercept_value",
+                    key="h2_intercept_value", persist_state="page",
                 )
 
         h2_run_cfg = {"traits": sorted(h2_traits), "intercept_h2": h2_intercept, "prevalence": h2_prevalence}
@@ -2240,7 +2892,7 @@ with tab_h2:
         m2.metric("Computed with these settings", len(h2_up_to_date))
         m3.metric("To run", len(h2_traits) - len(h2_up_to_date))
 
-        rerun_h2 = st.checkbox("Re-run traits already computed with these settings", key="h2_rerun")
+        rerun_h2 = st.checkbox("Re-run traits already computed with these settings", key="h2_rerun", persist_state="page")
         h2_blocked = (
             run_active
             or not h2_traits
@@ -2437,8 +3089,18 @@ with tab_h2:
                     st.caption(f"`{raw_log.relative_to(ROOT).as_posix()}`")
                     st.code(raw_log.read_text(encoding="utf-8", errors="replace"), language="log", height=400)
 
-    next_step_footer(TAB_H2, 'compute pairwise genetic correlations between the munged traits.')
+    next_step_footer(TAB_LDSC, 'compute pairwise genetic correlations between the munged traits.', VIEW_H2)
+
+
+with tab_ldsc:
+    step_header(TAB_LDSC)
+    ldsc_view = view_selector(TAB_LDSC)
+    if ldsc_view == VIEW_H2:
+        heritability_view()
+    elif ldsc_view == VIEW_RG:
+        genetic_correlation_view()
 
 # Roadmap stepper at the top of the page, filled last: it needs the Pipeline tab's trait selection
+# and the Candidate Explorer's current selection
 with roadmap_slot:
     render_roadmap(roadmap_statuses(selected_traits))
