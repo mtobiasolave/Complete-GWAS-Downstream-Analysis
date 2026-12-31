@@ -1,4 +1,4 @@
-"""On-demand g:Profiler pathway / GO enrichment of a candidate gene list (Candidate Explorer, Step 2).
+"""On-demand g:Profiler pathway / GO enrichment of a candidate gene list (Candidate Explorer, Step 3).
 
 1. REST client: POST https://biit.cs.ut.ee/gprofiler/api/gost/profile/ through the repo's hardened session
    (rna_genes_common.create_session: trust_env = False, no hidden urllib3 retries), explicit timeout, one short

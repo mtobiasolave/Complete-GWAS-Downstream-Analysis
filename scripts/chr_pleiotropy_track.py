@@ -1,4 +1,4 @@
-"""hg19 Chromosome Pleiotropy Track (ideogram / lollipop plot) for the Step 2 DNA and RNA tabs.
+"""hg19 Chromosome Pleiotropy Track (ideogram / lollipop plot) for the Step 2 DNA and RNA views.
 
 One lollipop per SNP: x = hg19 position (cumulative genome-wide, or Mb on one chromosome),
 y = number of selected traits the SNP is BH-significant in.

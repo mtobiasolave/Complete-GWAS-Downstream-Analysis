@@ -1,4 +1,4 @@
-"""Candidate Explorer (Step 2): weight-free, criteria-driven SNP and gene selection.
+"""Candidate Explorer (Step 3): weight-free, criteria-driven SNP and gene selection.
 
 Builds one row per rsID from the already-loaded DNA ASM and RNA m6A pleiotropy tables (with informational
 evidence attributes: layers, tag SNP, TSS / eQTL / concordant genes, RNA genes), filters it with three

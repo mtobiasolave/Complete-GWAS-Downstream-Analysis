@@ -1,4 +1,4 @@
-"""UpSet plot of cross-trait overlaps (Step 2 tabs of app.py: DNA, RNA and Multi-Omics).
+"""UpSet plot of cross-trait overlaps (Step 2 views of app.py: DNA, RNA and Multi-Omics).
 
 An UpSet plot replaces a Venn diagram when there are many sets (traits). Every item (SNP or gene) is
 assigned to exactly ONE intersection: the exact set of traits that contain it ("exclusive"

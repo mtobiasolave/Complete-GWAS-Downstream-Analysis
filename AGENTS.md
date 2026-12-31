@@ -38,6 +38,7 @@ and usage live in `README.md`; do not duplicate them here. Claude Code loads thi
 | `scripts/rg_matrix.py` | Lower-triangular All-vs-all rg matrix data (`lower_triangle`, `RgMatrix.mask/gaps`) |
 | `scripts/rg_network.py` | rg Network Graph: `build_rg_network` (dedup, significance / abs(rg) / sign filters, node stats, deterministic weighted label-propagation clusters), `layout_positions` (seeded NumPy Fruchterman-Reingold or circular), `node_sizes`, `build_rg_network_figure`; pure NumPy/Plotly, no networkx |
 | `scripts/chr_pleiotropy_track.py` | Chromosome Pleiotropy Track: `HG19_LENGTHS`, `normalize_chrom`, `chrom_offsets`, local position readers (`read_table_positions`, `read_cache_positions`, `read_ldscore_positions`, `merge_position_sources`, `cpg_position`, `read_tag_snps`), `prepare_chr_track_data`, `build_chr_pleiotropy_figure`; no network code |
+| `scripts/dashboard_nav.py` | Dashboard navigation model (no Streamlit import): `MAIN_TABS` / `TAB_*`, `TAB_VIEWS` / `VIEW_*` / `VIEW_KEYS`, `ROADMAP`, `step_header_text`, `resolve_tab` + `LEGACY_TABS` (older tab labels -> (tab, view)), `valid_view` (pill guard), `next_targets` (footer) |
 | `scripts/candidate_explorer.py` | Candidate Explorer: `build_candidate_locus_table` (one row per rsID, DNA + RNA, informational evidence attributes), `Criteria` (`min_traits`, `required_traits`, `gene_query`, `exclude_mhc`) + `filter_candidates` (fixed order, funnel dict, criteria summary; optional `positions`), extended-MHC helpers (`MHC_*`, `chrom_id`, `in_extended_mhc`, `mhc_status`, `background_genes`; reuses `chr_pleiotropy_track.normalize_chrom` / `parse_position`), `format_funnel`, `derive_candidate_genes`, `build_candidate_sankey_figure` (`SankeyBuilder`, detailed / compact); no weights, no network code |
 | `scripts/gprofiler_enrichment.py` | On-demand g:Profiler enrichment (Candidate Explorer): `build_payload` / `query_key` (SHA-256), `run_gprofiler_enrichment` (POST g:GOSt via `rna_genes_common.create_session`, never raises -> `EnrichmentResult`), `parse_gprofiler_results`, `filter_enrichment_results`, `build_enrichment_dotplot` (explicit x range from 0 via `dotplot_x_range`, also under Autoscale; `dotplot_height` compact for few terms); cache `results/.cache/gprofiler/` |
 | `scripts/upset_plot.py` | Cross-trait UpSet: `clean_items`, `trait_item_sets`, `compute_upset` (exclusive intersections), `upset_figure` (2x2 Plotly) |
@@ -48,6 +49,7 @@ and usage live in `README.md`; do not duplicate them here. Claude Code loads thi
 
 Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared helpers module):
 `test_annotate_rna_genes.py` (both RNA backends, offline fakes + 2 opt-in live classes), `test_candidate_explorer.py`,
+`test_dashboard_nav.py` (tabs, headers, legacy labels, pill guard, footer targets),
 `test_chr_pleiotropy_track.py`, `test_gprofiler_enrichment.py` (mocked HTTP + 1 opt-in live class), `test_gwas_preview.py`,
 `test_gz_inputs.py` (.gz/.bgz across modules + LDSC munge), `test_job_status.py`, `test_ldsc_h2_summary.py`,
 `test_rg_matrix.py`, `test_rg_network.py`, `test_snp_effects.py`, `test_summary_writers.py` (in-process rg/h2 writers, >8,191-char inputs),
@@ -68,17 +70,36 @@ Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared
   `rna.{source}_server` / `rna.{source}_cache_file` (f-strings: not dead keys).
 
 ## 4. Dashboard architecture (`app.py`)
-- Navigation: 4-stage roadmap (`ROADMAP`): 1 Select Sumstats -> 2 DNA / RNA Methylation -> 3 Munge Sumstats
-  -> 4 Heritability & Genetic Correlations. Tabs (`MAIN_TABS`, no emojis): `1 · Pipeline`, `2 · DNA Methylation`,
-  `2 · RNA Methylation`, `2 · Multi-Omics Overlap`, `2 · Candidate Explorer`, `3 · Munge Sumstats`,
-  `4 · Heritability (h²)`, `4 · Genetic Correlations (rg)`. Always refer to them through the `TAB_*` constants;
-  `tab_name` splits on `" · "` (step headers); a stale `main_tab` label (e.g. from an older version) is reconciled
-  before `st.tabs`. No sidebar (`initial_sidebar_state="collapsed"` is a harmless leftover).
-- `st.tabs(MAIN_TABS, key="main_tab", on_change="rerun")`; roadmap cards and "Next step" buttons set
-  `st.session_state["main_tab"]` via `go_to_tab`. Content is NOT gated on `.open`: every tab renders on every
-  run, so cross-tab values (selected traits, engine, cores, RNA source) and widget state persist.
-- The roadmap is drawn last into `roadmap_slot` (it needs the Pipeline tab's trait selection). Stage status
-  badges come from result files only (cheap checks).
+- Navigation model lives in `scripts/dashboard_nav.py` (pure, unit-tested): 5 main tabs, one per roadmap step
+  (`MAIN_TABS` = `ROADMAP` order, no emojis): `1 · Pipeline`, `2 · DNA / RNA Methylation`, `3 · Candidate Explorer`,
+  `4 · Munge Sumstats`, `5 · Heritability & Genetic Correlations`. Steps 2 and 5 hold views (`TAB_VIEWS`):
+  `DNA Methylation` (default) / `RNA Methylation` / `Multi-Omics Overlap`, and `Heritability (h²)` (default) /
+  `Genetic Correlations (rg)`. Always refer to them through the `TAB_*` / `VIEW_*` constants. Step headers:
+  `step_header_text` -> `Step X of 5 · <name>` (`tab_name` splits on the first `" · "`). No sidebar
+  (`initial_sidebar_state="collapsed"` is a harmless leftover).
+- `st.tabs(MAIN_TABS, key="main_tab", on_change="rerun")`; roadmap cards and "Next step" buttons call
+  `go_to_tab(tab, view=None)`, which sets `st.session_state["main_tab"]` and, for Steps 2 / 5, the view key.
+  Main tab content is NOT gated on `.open`: every main tab renders on every run, so cross-tab values (selected
+  traits, engine, cores) persist and the Candidate Explorer never depends on a Step 2 view having been shown.
+- View pills (`view_selector`): `st.segmented_control(required=True)` keyed `methylation_view` (Step 2) /
+  `ldsc_view` (Step 5), drawn under the step header; `dashboard_nav.valid_view` repairs a `None` or stale value
+  before the widget is created (last valid view in `_<key>_last`, then the default), so a tab is never blank.
+  Lazy rendering: `if / elif` on the pill calls ONE view function (`dna_methylation_view`, `rna_methylation_view`,
+  `multiomics_overlap_view`, `heritability_view`, `genetic_correlation_view`); the others do not run. Streamlit
+  drops the state of widgets that are not rendered, so every keyed value widget inside these views (and in
+  `trait_sharing_filter`, `upset_section`, `chr_track_section`, `snp_effect_inspector`, `rg_network_section`, the
+  rg / h2 log viewers) passes `persist_state="page"`; keep doing that for new widgets there. `st.data_editor` has
+  no `persist_state`: the h2 prevalence editor mirrors its values in `h2_prev_values` and re-seeds from it.
+  `rna_gene_source` (RNA view) is read by the Pipeline tab while hidden, which `persist_state` allows.
+- Legacy tab labels: `restore_tab_state()` runs before `st.tabs`; `dashboard_nav.resolve_tab` maps labels of the
+  previous 8-tab scheme (`2 · RNA Methylation`, `4 · Genetic Correlations (rg)`, ...) and the older emoji labels
+  (`LEGACY_TABS`, then name fragments) to `(main tab, view)` and preselects the view pill; unknown -> Pipeline.
+- "Next step" footer (`next_step_footer(tab, text, view)`, `dashboard_nav.next_targets`): *Continue: <next view>*
+  within Steps 2 / 5, plus the primary `Step N · <title>` button to the next step; keys `next_step_<step>[_<view
+  index>]_{within,stage,restart}`.
+- The roadmap (5 cards) is drawn last into `roadmap_slot` (it needs the Pipeline tab's trait selection and the
+  Candidate Explorer handoff). Stage status badges come from result files only (cheap checks); Step 3 = handoff
+  SNP / gene counts (not started without pleiotropy tables).
 - Run strip: `run_monitor` in an `st.fragment` (`run_every=3` while a run is active), rendered in the open tab;
   "Last run" summary, progress, collapsed "View log" expander, red `⛔ Cancel run` (key `cancel_<run_id>`).
 - Runs: `start_run` writes `logs/runs/<run_id>.log` + status file. Local engine: `sys.executable
@@ -86,12 +107,12 @@ Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared
   `sbatch --parsable scripts/run_pipeline.sbatch`. HPC is preselected when `sbatch` is on PATH. Cancel:
   `scancel` / `taskkill /T /F` / `killpg`. `run_status`: exit-code file, then `squeue` (error -> "unknown",
   never "failed"), then local process liveness. Finished runs trigger one full-page rerun.
-- Step 2 tabs: pleiotropy tables loaded once (`load_pleiotropy`, `st.cache_data` keyed on mtime);
+- Step 2 views: pleiotropy tables loaded once (`load_pleiotropy`, `st.cache_data` keyed on mtime);
   `trait_sharing_filter` (keys `{dna,rna,multi}_traits`, `_known_traits`, `_min_n`; newly seen traits are
   auto-selected) -> search -> table + TSV export -> UpSet section (keys `{dna,rna,multiomics}_upset_*`) ->
-  Chromosome Pleiotropy Track and SNP Effect & Direction Inspector (DNA and RNA tabs only). Multi-Omics = SNPs in both pleiotropy tables
+  Chromosome Pleiotropy Track and SNP Effect & Direction Inspector (DNA and RNA views only). Multi-Omics = SNPs in both pleiotropy tables
   (`load_multiomics`, trait list = union of both tracks). RNA source selectbox (key `rna_gene_source`,
-  initialized from config at startup) lives in the RNA tab and applies to the next run.
+  initialized from config at startup) lives in the RNA view and applies to the next run.
 - UpSet: built in memory from the tab's filtered table and selected traits; each item counted once in its
   exact trait combination; genes count for a trait when any of their SNPs is significant there. DNA gene sets:
   `CONCORDANT_GENES` / `CPG_GENES_5KB` / `GTEX_BRAIN_GENES`; Multi-Omics adds RNA `GENES` mapped by SNP.
@@ -102,7 +123,7 @@ Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared
   caches, LDSC LD-score files `ldsc.ld_ref_chr`). DNA tables have no SNP positions: unmatched DNA SNPs are
   reported as unmapped, or (opt-in checkbox) drawn at the lower-median hg19 position of their CpGs, flagged
   approximate. Tag SNP = `TAG_SNP` of `dna.mapping_table`; Multi-Omics = SNP in both pleiotropy tables.
-- Candidate Explorer tab (`candidate_explorer_section`, keys `cand_exp_*`): counts every trait of the loaded
+- Candidate Explorer tab, Step 3 (`candidate_explorer_section`, keys `cand_exp_*`): counts every trait of the loaded
   pleiotropy tables (`effect_traits`; no own trait selection). Locus table from the loaded tables
   (`candidate_locus_table`, cached on mtimes): DNA `SNP`, `TRAITS_PRESENT`, `CPG_GENES_5KB` (TSS), `GTEX_BRAIN_GENES`
   (eQTL), `CONCORDANT` / `CONCORDANT_GENES`; RNA `SNP`, `TRAITS_PRESENT`, `GENES`; Tag SNP = `TAG_SNP` of
@@ -148,12 +169,12 @@ Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared
   (*More info · Databases & settings*, key `cand_exp_gprof_guide`, right of the section title) shows the static guide
   `gprof.database_guide_markdown()` (`SOURCE_GUIDE` table + `SETTINGS_GUIDE` notes) in a keyed container
   (`cand_exp_gprof_guide_body`, compact CSS so it fits a 900 px-high window without inner scrolling); closed by default.
-- rg tab: modes All-vs-All Matrix (lower triangle via `rg_matrix.lower_triangle`; diagonal trimmed; transparent
+- rg view (Step 5): modes All-vs-All Matrix (lower triangle via `rg_matrix.lower_triangle`; diagonal trimmed; transparent
   overlay trace for NA / not-computed cells; `hoverongaps=False`), Target vs. Panel (forest plot) and Network
   Graph (`rg_network_section`; reuses the matrix trait selection; keys `rg_net_*`; edges red = positive / blue =
   negative like `RG_COLORSCALE`; node size = observed h² from `results/ldsc_h2` via `rg_h2_map`, uniform fallback).
   BH FDR is recomputed across the pairs on screen. Already computed pairs are reused unless *Re-run*.
-- h2 tab: observed / liability scale, intercept modes, settings-aware reuse, Panel vs. Target views,
+- h2 view (Step 5): observed / liability scale, intercept modes, settings-aware reuse, Panel vs. Target views,
   diagnostic checklist; BH FDR recomputed across the traits on screen (table + highlighting; the file
   `h2_summary.tsv` itself has no FDR column).
 
@@ -165,9 +186,10 @@ Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared
   (`main_tab`, `roadmap_row`, `roadmap_step_*`, `roadmap_go_*`, `run_strip`, `cancel_run_*`,
   `next_step_*_stage`, `cand_exp_gprof_guide_body`), `[data-testid="stTab"]`, `[data-selected]`, `[data-hovered]`,
   `.react-aria-SelectionIndicator`, `[data-testid="stAppDeployButton"]` (hidden). Never add unscoped rules that
-  reach inner widgets or the rg tab; never set `p { margin-bottom: 0 }` (Streamlit offsets markdown `p` by -1rem).
+  reach inner widgets or the rg view; never set `p { margin-bottom: 0 }` (Streamlit offsets markdown `p` by -1rem).
   Renaming a widget/container key silently breaks its CSS.
-- Widget keys are per tab (`pipeline_`, `dna_`, `rna_`, `multi_`/`multiomics_`, `cand_exp_`, `munge_`, `rg_`, `h2_` prefixes); keep
+- Widget keys are per tab / view (`pipeline_`, `dna_`, `rna_`, `multi_`/`multiomics_`, `cand_exp_`, `munge_`, `rg_`, `h2_` prefixes;
+  view pills `methylation_view` / `ldsc_view`); keep
   existing keys stable (session state and CSS depend on them).
 - Keyed widgets keep stale values when their options change: reconcile `st.session_state` before creating
   the widget (patterns: `trait_sharing_filter`, UpSet min-degree clamp, UpSet inspector key with a checksum).
@@ -235,7 +257,7 @@ Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared
 ## 8. Dev and verification commands (from the repo root, env activated)
 ```bash
 conda activate snakemake9_env
-python -m unittest discover -s tests       # pytest is NOT installed; 4 live-API tests skip by default
+python -m unittest discover -s tests       # pytest is NOT installed; 295 tests, 4 live-API tests skip by default
 RUN_LIVE_UCSC=1 RUN_LIVE_ENSEMBL=1 RUN_LIVE_GPROFILER=1 python -m unittest discover -s tests   # include live API checks
 python -m py_compile app.py scripts/*.py   # syntax check
 snakemake -n all                           # DAG dry-run (also: dna, rna, munge, rg, h2)

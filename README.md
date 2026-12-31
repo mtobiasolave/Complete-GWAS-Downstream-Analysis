@@ -66,14 +66,15 @@ A SNP is *present* in a trait when it is BH-significant in that trait. The pleio
 streamlit run app.py
 ```
 
-A **4-stage roadmap** at the top shows each stage's status (Ready / Partial / Not started). Click a card to jump to its first tab; "Next step" buttons at the bottom of every tab move along the roadmap.
+A **5-step roadmap** at the top shows each step's status (Ready / Partial / Not started); click a card to open its tab. There is one tab per step. Steps 2 and 5 have a row of view buttons (pills) under the step header; only the selected view is computed, and each view keeps its filters while another one is shown. "Next step" buttons at the bottom of every view move to the next view or step.
 
-| Stage | Tabs |
+| Tab | Views (pills) |
 |---|---|
-| 1 · Select Sumstats | Pipeline |
-| 2 · DNA / RNA Methylation | DNA Methylation · RNA Methylation · Multi-Omics Overlap · Candidate Explorer |
-| 3 · Munge Sumstats | Munge Sumstats |
-| 4 · Heritability & Genetic Correlations | Heritability (h²) · Genetic Correlations (r<sub>g</sub>) |
+| 1 · Pipeline | – |
+| 2 · DNA / RNA Methylation | DNA Methylation (default) · RNA Methylation · Multi-Omics Overlap |
+| 3 · Candidate Explorer | – |
+| 4 · Munge Sumstats | – |
+| 5 · Heritability & Genetic Correlations | Heritability (h²) (default) · Genetic Correlations (r<sub>g</sub>) |
 
 The **Last run** strip under the tab bar shows the latest run's status, target, engine and progress. **View log** (collapsed by default) shows the live log, and **⛔ Cancel run** stops an active run. The page refreshes the result tables when a run finishes.
 
@@ -82,23 +83,23 @@ The **Last run** strip under the tab bar shows the latest run's status, target, 
   - Choose the target: Both (DNA + RNA), DNA only or RNA only.
   - Choose the execution engine: Local, or HPC (Slurm). HPC is preselected when `sbatch` is available.
   - Press **Run pipeline**. Runs continue in the background, also after closing the browser.
-- **DNA Methylation, RNA Methylation and Multi-Omics Overlap** (Multi-Omics lists the SNPs significant in both tracks)
+- **Step 2 · DNA / RNA Methylation**: views DNA Methylation, RNA Methylation and Multi-Omics Overlap (Multi-Omics lists the SNPs significant in both tracks)
   - Filter the pleiotropy table by traits counted and a minimum number of shared traits, search by rsID, gene or CpG, and export the filtered table (TSV).
   - **Cross-trait overlap (UpSet)**, built from the filtered table:
     - Each SNP or gene is counted once, in the exact combination of selected traits where it is present, with per-trait totals.
     - Controls: minimum traits per intersection (default 2), number of intersections shown, sort order.
     - An inspector lists and exports the members of one intersection.
-    - Genes come from the tab's gene columns. DNA: concordant, CpG ≤ 5 kb or GTEx brain eQTL genes. RNA: genes containing the SNP. Multi-Omics: those plus the RNA genes. A gene counts for a trait when at least one of its SNPs is significant there.
-  - **Chromosome pleiotropy track (hg19)** (DNA and RNA tabs): a lollipop plot of the filtered SNPs along the genome, with height = number of selected traits.
+    - Genes come from the view's gene columns. DNA: concordant, CpG ≤ 5 kb or GTEx brain eQTL genes. RNA: genes containing the SNP. Multi-Omics: those plus the RNA genes. A gene counts for a trait when at least one of its SNPs is significant there.
+  - **Chromosome pleiotropy track (hg19)** (DNA and RNA views): a lollipop plot of the filtered SNPs along the genome, with height = number of selected traits.
     - Views: whole genome (alternating chromosome bands, ideogram strip) or a single chromosome with the real hg19 position in Mb (e.g. the MHC region on chr6).
     - Controls: minimum traits (default 2), color by chromosome / Tag SNP vs. LD proxy (DNA) / Multi-Omics (DNA + RNA) SNPs, labels for the top K loci (one per region). Hover shows rsID, hg19 position, traits, genes and category. A *Loci in view* table exports the plotted SNPs (TSV).
     - Positions are read only from local files, never online: the RNA annotation table and caches, then the LDSC HapMap3 LD-score reference. DNA tables store no SNP positions, so DNA SNPs outside those files are counted as "no local hg19 position". Optionally they can be drawn at their ASM CpG instead (approximate, open markers).
-  - **SNP Effect & Direction Inspector** (DNA and RNA tabs): compares a selected SNP's effect across the traits where it is significant.
+  - **SNP Effect & Direction Inspector** (DNA and RNA views): compares a selected SNP's effect across the traits where it is significant.
     - BETA/OR are harmonized to one reference allele (A1/A2 swaps and strand complements aligned; A/T and C/G SNPs resolved by allele frequency or flagged as strand-ambiguous).
     - Shows a concordance banner (Risk vs. Protective), a comparison table and a forest plot.
     - Statistics are read from the raw GWAS files (read-only; each file is read once and cached in `results/.cache/snp_effects/`).
-  - **RNA gene annotation source** (RNA tab): UCSC Genome Browser (hg19 / GENCODE v19, default) or Ensembl REST API (GRCh37). Applies to the next RNA run; the tab shows which source annotated the current table.
-- **Candidate Explorer** (Step 2): narrows the SNPs of the DNA and RNA pleiotropy tables to a candidate set with three transparent filters. There are no weights or scores.
+  - **RNA gene annotation source** (RNA view): UCSC Genome Browser (hg19 / GENCODE v19, default) or Ensembl REST API (GRCh37). Applies to the next RNA run; the view shows which source annotated the current table.
+- **Step 3 · Candidate Explorer**: narrows the SNPs of the DNA and RNA pleiotropy tables to a candidate set with three transparent filters. There are no weights or scores.
   - Filters (one compact box): **Minimum traits** (slider), **Must include trait(s)** (every listed trait must be present) and **Search rsID / Gene** (case-insensitive part of an rsID or mapped gene). Trait counts use every trait of the loaded tables.
   - **Exclude extended MHC (chr6:25–34 Mb)** (toggle, off by default): a sensitivity check that drops SNPs located at GRCh37/hg19 chr6:25,000,000–34,000,000, so long-range LD across the HLA / histone clusters cannot dominate the candidates or the enrichment (its *Assay background* is then built from the non-MHC SNPs too). Positions come from local files only (the same sources as the chromosome track); a SNP without a local position is kept, and the funnel says how many. DNA SNPs outside the LDSC HapMap3 reference get their exact dbSNP hg19 position from the local UCSC rsID cache (`results/.cache/ucsc_hg19_rsid_positions.json`, git-ignored: copy it to another machine or those SNPs stay unchecked).
   - A filter funnel below the box shows each active filter, e.g. `7,368 SNPs loaded (DNA 4,813 · RNA 2,624; 69 in both) → ≥ 2 traits: 2,166 → Final: 2,166 SNPs (1,115 unique genes)`, plus the criteria summary.
@@ -111,11 +112,11 @@ The **Last run** strip under the tab bar shows the latest run's status, target, 
     - *GO driver terms only* collapses redundant GO hierarchy hits to g:Profiler's highlighted driver terms; Reactome, KEGG and WikiPathways terms are always kept.
     - Results: a dot plot of the top terms (x = -log10 adjusted p or gene ratio, dot size = overlapping candidate genes, color and symbol = database; PNG or SVG export from the chart toolbar) and a sortable table with the exact matching candidate genes per term, with TSV download.
     - Results are cached in `results/.cache/gprofiler/`; repeating a query loads the cache (*Re-query* refreshes it). Without internet (e.g. an HPC compute node) the section shows an error and the rest of the tab keeps working.
-- **Munge Sumstats**
+- **Step 4 · Munge Sumstats**
   - Select traits to munge (or tick *Include already munged traits*), check the reference alleles file and each trait's sample size (manual N > N column override > detected N column; the resolved LDSC flags are shown), then press **Run Munging**.
   - Each trait shows Queued / Running / Done with a live log.
   - The inventory lists `results/munged/` with size, date, SNPs with Z, mean χ² and λGC, plus file previews.
-- **Heritability (h²)**
+- **Step 5 · Heritability & Genetic Correlations**, view **Heritability (h²)**
   - Select munged traits (*Select all* for a batch). For case-control traits switch on **Liability scale** and enter the population and sample prevalence (see [liability scale](#heritability-h2-liability-scale)).
   - **⚙️ Advanced options** sets the intercept: *Free* (LDSC default), *Constrained to 1* or a *Fixed value*.
   - Traits already computed with the same settings are reused (tick *Re-run* to force).
@@ -128,11 +129,11 @@ The **Last run** strip under the tab bar shows the latest run's status, target, 
     - An **LDSC diagnostic checklist**: mean χ² ≥ 1.02, intercept ≈ 1 (or lower if GC-corrected), ratio ≈ 0 (10–20% is not uncommon), ≥ 200,000 regression SNPs, 0 ≤ h² ≤ 1. These benchmarks are quoted from the LDSC wiki, which defines no minimum h² Z-score.
     - The raw LDSC log.
   - Results computed with settings other than the selected ones are flagged.
-- **Genetic Correlations (r<sub>g</sub>)**
+- **Step 5**, view **Genetic Correlations (r<sub>g</sub>)**
   - Check the munged-sumstats QC table, choose **All-vs-All Matrix** (N ≥ 2 traits, N(N−1)/2 pairs), **Target vs. Panel** (one target, K panel traits) or **Network Graph** (same trait selection as the matrix), then press **Run Genetic Correlation**.
   - Already computed pairs are reused (tick *Re-run* to recompute), and a status panel shows per-pair progress and a live LDSC log.
   - Results show a **lower-triangular r<sub>g</sub> heatmap** (each pair once; pairs that are NA or not yet computed keep a tooltip) or a forest plot with 95% CI, plus a table with BH FDR across the pairs on screen (`*` = FDR < 5%) and TSV export.
-  - The **Network Graph** draws traits as nodes and significant correlations as edges (red = positive, blue = negative, width ∝ |r<sub>g</sub>|). Filters: significance (BH FDR / nominal P / all pairs), minimum |r<sub>g</sub>|, edge sign, hide isolated traits. Layout: force-directed (reproducible, seed 42) or circular. Nodes are sized by observed-scale h² from the Heritability tab when available and colored by cluster, degree or h². Hovering an edge shows r<sub>g</sub> ± SE, P and FDR. Below the graph are a summary line and the filtered edge table (TSV export).
+  - The **Network Graph** draws traits as nodes and significant correlations as edges (red = positive, blue = negative, width ∝ |r<sub>g</sub>|). Filters: significance (BH FDR / nominal P / all pairs), minimum |r<sub>g</sub>|, edge sign, hide isolated traits. Layout: force-directed (reproducible, seed 42) or circular. Nodes are sized by observed-scale h² from the Heritability (h²) view when available and colored by cluster, degree or h². Hovering an edge shows r<sub>g</sub> ± SE, P and FDR. Below the graph are a summary line and the filtered edge table (TSV export).
 
 ---
 
@@ -181,7 +182,7 @@ git -C ../ldsc apply --check "$PWD/patches/ldsc_python3.patch" && git -C ../ldsc
   - Munging recognizes `SNP`/`snp`/`rsID`, `A1`/`allele1`/`effect_allele`, `A2`/`allele2`/`other_allele`, `P`/`p`/`p.value`/`PVAL`, and sample-size columns `N`, `n`, `N_eff`, `Neff`, `N_EFF`, `N_TOTAL`, `NTotal`, `Weight`.
 - **Sample size for munging:** a manual N (Munge tab, or `ldsc.n_override` in `config.yaml`) wins over an N column override (`ldsc.n_col_override`), which wins over the detected column.
   - A manual N also tells LDSC to ignore the file's N / N_CAS / N_CON columns; without that, LDSC would silently keep the file's N.
-  - h² and r<sub>g</sub> runs reuse each trait's munge-time N automatically, and the h² tab shows which N was used.
+  - h² and r<sub>g</sub> runs reuse each trait's munge-time N automatically, and the Heritability (h²) view shows which N was used.
 
 ### Directory structure
 All paths are relative to the repository root, so the folder can move between a workstation and the HPC unchanged.
@@ -218,6 +219,7 @@ All paths are relative to the repository root, so the folder can move between a 
 │   ├── candidate_explorer.py      # Candidate Explorer: 3-input filter + Non-MHC toggle, funnel, genes, Sankey (dashboard)
 │   ├── gprofiler_enrichment.py    # On-demand g:Profiler GO / pathway enrichment + dot plot (dashboard)
 │   ├── rg_network.py              # Interactive rg network graph (dashboard)
+│   ├── dashboard_nav.py           # Dashboard tabs, view pills, step headers, legacy tab labels
 │   ├── run_pipeline.py            # Launcher used by the dashboard and run_pipeline.sbatch
 │   ├── run_pipeline.sbatch        # Slurm controller job
 │   ├── ldsnps_filtering.py        # Reference builder: Excel -> DNA_ASM_mapping_table.tsv
@@ -312,7 +314,7 @@ LDSC estimates SNP heritability on the **observed scale**. For a case-control tr
 - `--samp-prev` (**P**): proportion of cases in the GWAS sample.
   - Use **P = 0.5** when the trait was munged with an **effective sample size** (sum of per-cohort effective N, e.g. a `Neff` / `N_EFF` column), as recommended by Grotzinger et al. (2023, *Biological Psychiatry*) for meta-analysed GWAS.
   - Otherwise (total N, or a manual N of cases + controls) use the actual case fraction, cases / (cases + controls).
-  - The h² tab shows which N each trait was munged with (from its munge log) and pre-fills P = 0.5 for effective-N traits.
+  - The Heritability (h²) view shows which N each trait was munged with (from its munge log) and pre-fills P = 0.5 for effective-N traits.
   - It warns when P = 0.5 is used with a total N, or when a half effective N (`Neff_half`) was used, which would inflate h² about 2×.
 
 LDSC prints either the observed or the liability estimate. For liability runs, the observed-scale h² is recovered exactly with LDSC's own conversion factor.
