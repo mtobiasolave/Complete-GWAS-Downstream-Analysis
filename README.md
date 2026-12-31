@@ -112,9 +112,10 @@ The **Last run** strip under the tab bar shows the latest run's status, target, 
     - The raw LDSC log.
   - Results computed with settings other than the selected ones are flagged.
 - **📊 Genetic Correlations (r<sub>g</sub>)**
-  - Check the munged-sumstats QC table, choose **All-vs-All Matrix** (N ≥ 2 traits, N(N−1)/2 pairs) or **Target vs. Panel** (one target, K panel traits), then press **Run Genetic Correlation**.
+  - Check the munged-sumstats QC table, choose **All-vs-All Matrix** (N ≥ 2 traits, N(N−1)/2 pairs), **Target vs. Panel** (one target, K panel traits) or **Network Graph** (same trait selection as the matrix), then press **Run Genetic Correlation**.
   - Already computed pairs are reused (tick *Re-run* to recompute), and a status panel shows per-pair progress and a live LDSC log.
   - Results show a **lower-triangular r<sub>g</sub> heatmap** (each pair once; pairs that are NA or not yet computed keep a tooltip) or a forest plot with 95% CI, plus a table with BH FDR across the pairs on screen (`*` = FDR < 5%) and TSV export.
+  - The **Network Graph** draws traits as nodes and significant correlations as edges (red = positive, blue = negative, width ∝ |r<sub>g</sub>|). Filters: significance (BH FDR / nominal P / all pairs), minimum |r<sub>g</sub>|, edge sign, hide isolated traits. Layout: force-directed (reproducible, seed 42) or circular. Nodes are sized by observed-scale h² from the Heritability tab when available and colored by cluster, degree or h². Hovering an edge shows r<sub>g</sub> ± SE, P and FDR. Below the graph are a summary line and the filtered edge table (TSV export).
 
 ---
 
@@ -196,6 +197,7 @@ All paths are relative to the repository root, so the folder can move between a 
 │   ├── gwas_preview.py            # 10-row raw GWAS preview (dashboard)
 │   ├── rg_matrix.py               # Lower-triangular rg matrix (dashboard)
 │   ├── upset_plot.py              # Cross-trait UpSet plot (dashboard)
+│   ├── rg_network.py              # Interactive rg network graph (dashboard)
 │   ├── run_pipeline.py            # Launcher used by the dashboard and run_pipeline.sbatch
 │   ├── run_pipeline.sbatch        # Slurm controller job
 │   ├── ldsnps_filtering.py        # Reference builder: Excel -> DNA_ASM_mapping_table.tsv

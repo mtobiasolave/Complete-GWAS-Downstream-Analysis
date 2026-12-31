@@ -36,6 +36,7 @@ and usage live in `README.md`; do not duplicate them here. Claude Code loads thi
 | `scripts/snp_effects.py` | SNP Effect & Direction Inspector: read-only raw-GWAS extraction, allele harmonization, concordance; cache `results/.cache/snp_effects/` |
 | `scripts/gwas_preview.py` | Bounded 10-row raw GWAS preview (Pipeline tab) |
 | `scripts/rg_matrix.py` | Lower-triangular All-vs-all rg matrix data (`lower_triangle`, `RgMatrix.mask/gaps`) |
+| `scripts/rg_network.py` | rg Network Graph: `build_rg_network` (dedup, significance / abs(rg) / sign filters, node stats, deterministic weighted label-propagation clusters), `layout_positions` (seeded NumPy Fruchterman-Reingold or circular), `node_sizes`, `build_rg_network_figure`; pure NumPy/Plotly, no networkx |
 | `scripts/upset_plot.py` | Cross-trait UpSet: `clean_items`, `trait_item_sets`, `compute_upset` (exclusive intersections), `upset_figure` (2x2 Plotly) |
 | `scripts/run_pipeline.py` | Launcher used by `app.py` and the sbatch controller (`python -m snakemake <target> --rerun-incomplete ...`) |
 | `scripts/run_pipeline.sbatch` | Slurm controller job (`--partition=irbio01`, log `logs/runs/controller_%j.log`) |
@@ -45,7 +46,7 @@ and usage live in `README.md`; do not duplicate them here. Claude Code loads thi
 Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared helpers module):
 `test_annotate_rna_genes.py` (both RNA backends, offline fakes + 2 opt-in live classes), `test_gwas_preview.py`,
 `test_gz_inputs.py` (.gz/.bgz across modules + LDSC munge), `test_job_status.py`, `test_ldsc_h2_summary.py`,
-`test_rg_matrix.py`, `test_snp_effects.py`, `test_summary_writers.py` (in-process rg/h2 writers, >8,191-char inputs),
+`test_rg_matrix.py`, `test_rg_network.py`, `test_snp_effects.py`, `test_summary_writers.py` (in-process rg/h2 writers, >8,191-char inputs),
 `test_upset_plot.py`.
 
 ## 3. Snakefile
@@ -90,8 +91,10 @@ Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared
   `CONCORDANT_GENES` / `CPG_GENES_5KB` / `GTEX_BRAIN_GENES`; Multi-Omics adds RNA `GENES` mapped by SNP.
   No tag/proxy split is possible (the pleiotropy tables have no such column).
 - rg tab: modes All-vs-All Matrix (lower triangle via `rg_matrix.lower_triangle`; diagonal trimmed; transparent
-  overlay trace for NA / not-computed cells; `hoverongaps=False`) and Target vs. Panel (forest plot). BH FDR is
-  recomputed across the pairs on screen. Already computed pairs are reused unless *Re-run*.
+  overlay trace for NA / not-computed cells; `hoverongaps=False`), Target vs. Panel (forest plot) and Network
+  Graph (`rg_network_section`; reuses the matrix trait selection; keys `rg_net_*`; edges red = positive / blue =
+  negative like `RG_COLORSCALE`; node size = observed h² from `results/ldsc_h2` via `rg_h2_map`, uniform fallback).
+  BH FDR is recomputed across the pairs on screen. Already computed pairs are reused unless *Re-run*.
 - h2 tab: observed / liability scale, intercept modes, settings-aware reuse, Panel vs. Target views,
   diagnostic checklist; BH FDR recomputed across the traits on screen (table + highlighting; the file
   `h2_summary.tsv` itself has no FDR column).

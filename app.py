@@ -60,6 +60,7 @@ import snp_effects  # noqa: E402
 from rg_matrix import lower_triangle  # noqa: E402
 from gwas_preview import PREVIEW_ROWS, preview_gwas  # noqa: E402
 from upset_plot import clean_items, compute_upset, trait_item_sets, upset_figure  # noqa: E402
+from rg_network import build_rg_network, build_rg_network_figure  # noqa: E402
 
 RUNS_DIR = ROOT / "logs" / "runs"
 # SNP effect inspector (DNA & RNA tabs): per-trait raw GWAS extracts, harmonized in snp_effects.py
@@ -90,7 +91,12 @@ LDSC_METRIC_RE = {
 }
 RG_DIR = ROOT / "results" / "ldsc_rg"
 RG_STDOUT_DIR = RG_DIR / "stdout"
-RG_MODES = ["All-vs-All Matrix", "Target vs. Panel (Hub & Spokes)"]
+RG_MODES = ["All-vs-All Matrix", "Target vs. Panel (Hub & Spokes)", "Network Graph"]
+# Network Graph controls (label -> rg_network argument)
+RG_NET_SIGNIFICANCE = {"BH FDR": "fdr", "Nominal P": "p", "All pairs": "all"}
+RG_NET_SIGNS = {"All": "both", "Positive only": "positive", "Negative only": "negative"}
+RG_NET_LAYOUTS = {"Force-directed": "force", "Circular": "circular"}
+RG_NET_COLORS = {"Cluster": "cluster", "Degree (edges shown)": "degree", "Heritability (h²)": "h2"}
 # Diverging blue <-> red with a neutral gray midpoint at rg = 0
 RG_COLORSCALE = [[0.0, "#184f95"], [0.25, "#6da7ec"], [0.5, "#f0efec"], [0.75, "#ec8f8e"], [1.0, "#a32c2b"]]
 RG_SIG_COLOR = "#2a78d6"
@@ -965,6 +971,82 @@ def rg_forest(view: pd.DataFrame, target: str, alpha: float) -> go.Figure:
         legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
     )
     return fig
+
+def rg_h2_map() -> dict:
+    """{trait: (observed-scale h2, SE)} from the Heritability tab's LDSC logs (results/ldsc_h2/)."""
+    h2 = load_h2_results(h2_signature())
+    return {t: (v, se) for t, v, se in zip(h2["Trait"], h2["h2 (observed)"], h2["SE (observed)"]) if pd.notna(v)}
+
+
+def rg_network_section(view: pd.DataFrame, traits: list, alpha: float) -> None:
+    """Network Graph mode: controls (keys rg_net_*), the network figure, a summary line and the edge table."""
+    c_sig, c_thr, c_rg, c_sign = st.columns([1.1, 0.9, 1.5, 1.1])
+    significance = RG_NET_SIGNIFICANCE[c_sig.selectbox("Significance", list(RG_NET_SIGNIFICANCE), key="rg_net_significance")]
+    threshold = c_thr.number_input(
+        "Threshold", min_value=0.0001, max_value=1.0, value=float(alpha), step=0.01, format="%.4g",
+        key="rg_net_alpha", disabled=significance == "all",
+        help="Edges need FDR (or P) below this value. Default: the pipeline's fdr_alpha.",
+    )
+    min_abs_rg = c_rg.slider("Minimum |rg|", 0.0, 1.0, 0.20, 0.05, key="rg_net_min_abs")
+    sign = RG_NET_SIGNS[c_sign.selectbox("Edge sign", list(RG_NET_SIGNS), key="rg_net_sign")]
+    c_layout, c_color, c_hide, c_labels = st.columns([1.1, 0.9, 1.5, 1.1], vertical_alignment="bottom")
+    layout = RG_NET_LAYOUTS[c_layout.radio("Layout", list(RG_NET_LAYOUTS), horizontal=True, key="rg_net_layout")]
+    color_label = c_color.selectbox("Node color", list(RG_NET_COLORS), key="rg_net_color")
+    hide_isolated = c_hide.checkbox("Hide isolated traits", value=True, key="rg_net_hide_isolated")
+    edge_labels = c_labels.checkbox("Show rg labels on edges", value=False, key="rg_net_edge_labels")
+
+    net = build_rg_network(view, traits, rg_h2_map(), significance, float(threshold), min_abs_rg, sign, hide_isolated)
+    color_by = RG_NET_COLORS[color_label]
+    notes = []
+    if color_by == "h2" and net.n_with_h2 == 0:
+        color_by = "cluster"
+        notes.append("No h² results for these traits, so nodes are colored by cluster.")
+    if not net.edges:
+        st.info("No trait pair passes the current filters. Loosen the significance filter, lower the minimum "
+                "|rg| or include both signs.")
+    else:
+        st.plotly_chart(build_rg_network_figure(net, layout, color_by, edge_labels), key="rg_network")
+
+    counts = net.counts()
+    strongest = net.strongest_edge()
+    st.markdown(
+        f"**{counts['traits']}** traits · **{counts['edges']}** edges "
+        f"(**{counts['positive']}** positive, **{counts['negative']}** negative)"
+        + (f" · strongest: **{strongest.a} ↔ {strongest.b}** (rg {strongest.rg:.2f})" if strongest else "")
+    )
+    if net.hidden:
+        notes.append(f"{len(net.hidden)} isolated trait(s) hidden: {', '.join(net.hidden)}.")
+    if net.nodes and net.n_with_h2 == 0:
+        notes.append("Node size is uniform: no h² results in `results/ldsc_h2/` for these traits "
+                     "(run them in **Step 4 · Heritability**).")
+    elif net.nodes and net.n_with_h2 < len(net.nodes):
+        notes.append(f"Node size = observed-scale h² (Heritability tab); {len(net.nodes) - net.n_with_h2} trait(s) "
+                     "without a positive h² are drawn small (hover: \"h² not run\").")
+    elif net.nodes:
+        notes.append("Node size = observed-scale h² from the Heritability tab.")
+    st.caption(
+        "Red = positive rg, blue = negative rg (as in the matrix); edge width grows with |rg|. Hover an edge's "
+        "midpoint for its statistics. Force-directed layout pulls strongly correlated traits together; clusters "
+        "group traits linked by strong shown edges (either sign). " + " ".join(notes)
+    )
+
+    edges = pd.DataFrame(
+        [(e.a, e.b, e.rg, e.se, e.p, e.fdr) for e in net.edges],
+        columns=["Trait 1", "Trait 2", "rg", "SE", "P-value", "FDR"],
+    )
+    edges = edges.reindex(edges["rg"].abs().sort_values(ascending=False).index)
+    with st.expander(f"Filtered edge table ({len(edges)})"):
+        st.dataframe(edges, hide_index=True, width="stretch", column_config={
+            "rg": st.column_config.NumberColumn(format="%.3f"),
+            "SE": st.column_config.NumberColumn(format="%.3f"),
+            "P-value": st.column_config.NumberColumn(format="%.2e"),
+            "FDR": st.column_config.NumberColumn("FDR (BH)", format="%.2e"),
+        })
+        st.download_button(
+            "⬇️ Export edges (TSV)", edges.to_csv(sep="\t", index=False, na_rep="NA").encode("utf-8"),
+            file_name="genetic_correlation_network_edges.tsv", mime="text/tab-separated-values",
+            key="rg_net_download",
+        )
 
 
 def rg_run_pairs(run: dict) -> list:
@@ -1972,6 +2054,7 @@ with tab_rg:
 
         rg_mode = st.radio("Analysis Mode", RG_MODES, horizontal=True, key="rg_mode")
         hub_mode = rg_mode == RG_MODES[1]
+        net_mode = rg_mode == RG_MODES[2]   # Network Graph: same trait selection and pairs as the matrix
         if hub_mode:
             rg_target = st.selectbox("Primary / Target trait", rg_choices, key="rg_target", format_func=rg_label)
             panel_choices = [t for t in rg_choices if t != rg_target]
@@ -2058,6 +2141,8 @@ with tab_rg:
                 st.warning("No pair of this selection has an estimated rg; see the Note column.")
             elif hub_mode:
                 st.plotly_chart(rg_forest(rg_results, rg_target, fdr_alpha), key="rg_forest")
+            elif net_mode:
+                rg_network_section(rg_results, rg_traits, fdr_alpha)
             else:
                 st.plotly_chart(rg_heatmap(rg_results, rg_traits, fdr_alpha), key="rg_heatmap")
 
