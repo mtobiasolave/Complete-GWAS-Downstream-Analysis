@@ -104,7 +104,12 @@ The **Last run** strip under the tab bar shows the latest run's status, target, 
   - *Candidate SNPs* table: one row per rsID with informational evidence columns (Layers = DNA + RNA / DNA only / RNA only, trait counts, Tag SNP, TSS ≤ 5 kb, Brain eQTL, TSS = eQTL, RNA Gene, gene(s), trait list) and a TSV download. Genes are cleaned (`NA` / `intergenic` dropped) and deduplicated case-insensitively (e.g. C2ORF15 / C2orf15 → C2orf15).
   - *Derived Candidate Genes* table: every mapped gene of the passing SNPs with supporting SNPs, trait count and evidence flags; TSV download and a plain gene list (.txt, one gene per line) for enrichment tools.
   - A live Sankey diagram shows the flow: *Detailed* (traits → SNPs → genes, top N SNPs) or *Compact* (traits → evidence layer → genes, top N genes).
-  - The current selection (SNPs, genes, criteria summary and both tables) is kept in the session for upcoming downstream (enrichment) features.
+  - The current selection (SNPs, genes, criteria summary and both tables) is kept in the session for downstream features.
+  - **Pathway & GO Enrichment (g:Profiler)**, below the Sankey: tests the candidate genes (or a pasted gene list) for over-representation with [g:Profiler](https://biit.cs.ut.ee/gprofiler/). Nothing is sent until you press **Run enrichment**, and only gene symbols are sent.
+    - Settings: databases (GO:BP, GO:MF, GO:CC, Reactome, KEGG, WikiPathways), background (*Whole genome* or *Assay background* = all genes mapped to the loaded DNA and RNA SNPs, which accounts for the genes the assays can reach) and correction (BH FDR 5%, matching the pipeline, or g:Profiler's g:SCS 5%). *More info · Databases & settings* (next to the section title) opens a short guide to each database and these settings.
+    - *GO driver terms only* collapses redundant GO hierarchy hits to g:Profiler's highlighted driver terms; Reactome, KEGG and WikiPathways terms are always kept.
+    - Results: a dot plot of the top terms (x = -log10 adjusted p or gene ratio, dot size = overlapping candidate genes, color and symbol = database; PNG or SVG export from the chart toolbar) and a sortable table with the exact matching candidate genes per term, with TSV download.
+    - Results are cached in `results/.cache/gprofiler/`; repeating a query loads the cache (*Re-query* refreshes it). Without internet (e.g. an HPC compute node) the section shows an error and the rest of the tab keeps working.
 - **Munge Sumstats**
   - Select traits to munge (or tick *Include already munged traits*), check the reference alleles file and each trait's sample size (manual N > N column override > detected N column; the resolved LDSC flags are shown), then press **Run Munging**.
   - Each trait shows Queued / Running / Done with a live log.
@@ -210,6 +215,7 @@ All paths are relative to the repository root, so the folder can move between a 
 │   ├── upset_plot.py              # Cross-trait UpSet plot (dashboard)
 │   ├── chr_pleiotropy_track.py    # hg19 chromosome pleiotropy track (dashboard)
 │   ├── candidate_explorer.py      # Candidate Explorer: 3-input filter, funnel, genes, Sankey (dashboard)
+│   ├── gprofiler_enrichment.py    # On-demand g:Profiler GO / pathway enrichment + dot plot (dashboard)
 │   ├── rg_network.py              # Interactive rg network graph (dashboard)
 │   ├── run_pipeline.py            # Launcher used by the dashboard and run_pipeline.sbatch
 │   ├── run_pipeline.sbatch        # Slurm controller job
@@ -294,7 +300,7 @@ sbatch scripts/run_pipeline.sbatch all SUD2023,BipolarDisorder2024
 ```bash
 python -m unittest discover -s tests
 ```
-Three live API tests are skipped by default; set `RUN_LIVE_UCSC=1` and/or `RUN_LIVE_ENSEMBL=1` to include them. Two LDSC munge tests also skip when `../ldsc` is missing.
+Four live API tests are skipped by default; set `RUN_LIVE_UCSC=1`, `RUN_LIVE_ENSEMBL=1` and/or `RUN_LIVE_GPROFILER=1` to include them. Two LDSC munge tests also skip when `../ldsc` is missing.
 
 ---
 

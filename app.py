@@ -63,6 +63,7 @@ from upset_plot import clean_items, compute_upset, trait_item_sets, upset_figure
 from rg_network import build_rg_network, build_rg_network_figure  # noqa: E402
 import chr_pleiotropy_track as chr_track  # noqa: E402
 import candidate_explorer as cand  # noqa: E402
+import gprofiler_enrichment as gprof  # noqa: E402
 
 RUNS_DIR = ROOT / "logs" / "runs"
 # SNP effect inspector (DNA & RNA tabs): per-trait raw GWAS extracts, harmonized in snp_effects.py
@@ -140,6 +141,15 @@ CAND_DEFAULTS = {"cand_exp_min_traits": 1, "cand_exp_required": [], "cand_exp_se
 # st.session_state[CANDIDATE_SELECTION_KEY] = {snps, genes, criteria_summary, snps_df, genes_df, traits}: the
 # current Candidate Explorer result, read by downstream (enrichment) features
 CANDIDATE_SELECTION_KEY = "candidate_explorer_selection"
+# On-demand g:Profiler enrichment inside the Candidate Explorer (keys cand_exp_gprof_*)
+GPROF_DEFAULTS = {
+    "cand_exp_gprof_sources": list(gprof.DEFAULT_SOURCES), "cand_exp_gprof_background": "annotated",
+    "cand_exp_gprof_method": "fdr", "cand_exp_gprof_driver": False, "cand_exp_gprof_use_custom": False,
+    "cand_exp_gprof_custom": "", "cand_exp_gprof_x": "neg_log10_p", "cand_exp_gprof_top_n": 20,
+    "cand_exp_gprof_export": "png",
+}
+GPROF_RESULT_KEY = "cand_exp_gprof_result"     # {"key": query hash, "result": EnrichmentResult}
+GPROF_CACHE_DIR = ROOT / "results" / ".cache" / "gprofiler"
 # Main tabs in roadmap order. The active label lives in st.session_state[MAIN_TAB_KEY], so the
 # roadmap cards and "Next step" buttons can switch tabs; every tab still renders on each run.
 MAIN_TAB_KEY = "main_tab"
@@ -931,6 +941,139 @@ def candidate_explorer_section() -> None:
                   "Middle column = evidence layer of each SNP-gene link (a DNA gene takes its strongest DNA evidence: "
                   "concordant > brain eQTL > TSS ≤ 5 kb); ribbon width = number of SNPs.")
         st.caption(legend)
+    gprofiler_section(st.session_state[CANDIDATE_SELECTION_KEY], cand.merge_genes(*locus["genes"]))
+
+
+def gprof_go_driver(row) -> str:
+    return ("✓" if row["highlighted"] else "—") if str(row["source"]).startswith("GO:") else "n/a"
+
+
+def gprofiler_section(selection: dict, universe: list) -> None:
+    """On-demand g:Profiler enrichment of the Candidate Explorer genes (keys cand_exp_gprof_*). Queries only on
+    the Run button; results are cached on disk (results/.cache/gprofiler/) and kept in session state."""
+    st.divider()
+    c_title, c_guide = st.columns([3, 1], vertical_alignment="center")
+    c_title.subheader("Pathway & GO Enrichment (g:Profiler)")
+    with c_guide.container(horizontal=True, horizontal_alignment="right"):
+        with st.popover("More info · Databases & settings", type="tertiary", icon=":material/info:",
+                        key="cand_exp_gprof_guide"), st.container(key="cand_exp_gprof_guide_body", gap="small"):
+            st.markdown(gprof.database_guide_markdown())
+    for key, value in GPROF_DEFAULTS.items():
+        st.session_state.setdefault(key, value)
+    st.session_state["cand_exp_gprof_sources"] = [s for s in st.session_state["cand_exp_gprof_sources"]
+                                                  if s in gprof.SOURCES]
+
+    with st.expander("Optional: paste or edit custom gene list", expanded=False):
+        use_custom = st.checkbox("Use this gene list instead of the Candidate Explorer genes",
+                                 key="cand_exp_gprof_use_custom")
+        custom_text = st.text_area("Gene symbols (one per line, or separated by commas / spaces)",
+                                   key="cand_exp_gprof_custom", height=120,
+                                   help="For ad-hoc tests; the Candidate Explorer filters above stay unchanged.")
+    custom_genes = gprof.clean_genes(custom_text)
+    if use_custom and custom_genes:
+        genes = custom_genes
+        st.caption(f"Input: **{len(genes):,} unique gene{'' if len(genes) == 1 else 's'}** from the custom list")
+    else:
+        genes = gprof.clean_genes(selection["genes"])
+        st.caption(f"Input: **{len(genes):,} unique gene{'' if len(genes) == 1 else 's'}** from "
+                   f"{len(selection['snps']):,} SNP{'' if len(selection['snps']) == 1 else 's'} · "
+                   f"Criteria: {selection['criteria_summary']}"
+                   + (" · custom list is empty, using the candidate genes" if use_custom else ""))
+
+    c_src, c_bg, c_method, c_driver, c_run = st.columns([1.9, 1.5, 1.1, 1.05, 0.9], vertical_alignment="bottom")
+    sources = c_src.multiselect("Databases", list(gprof.SOURCES), key="cand_exp_gprof_sources",
+                                help="GO:BP / GO:MF / GO:CC = Gene Ontology biological process / molecular function "
+                                "/ cellular component; REAC = Reactome; KEGG; WP = WikiPathways.")
+    domain_scope = c_bg.selectbox(
+        "Background", list(gprof.DOMAIN_SCOPES), key="cand_exp_gprof_background",
+        format_func=lambda s: ("Whole genome (annotated)" if s == "annotated"
+                               else f"Assay background (all {len(universe):,} loaded methylation genes)"),
+        help="Whole genome: all annotated human genes. Assay background: only the genes mapped to any SNP of the "
+        "loaded DNA ASM and RNA m6A tables (corrects for the genes the assays can reach).")
+    method = c_method.selectbox("Multiple-testing correction", list(gprof.METHODS), key="cand_exp_gprof_method",
+                                format_func=lambda m: "BH FDR (5%)" if m == "fdr" else "g:SCS (5%)",
+                                help="BH FDR matches the pipeline's correction; g:SCS is g:Profiler's default.")
+    driver_only = c_driver.checkbox(
+        "GO driver terms only", key="cand_exp_gprof_driver",
+        help="Collapses redundant GO hierarchy hits to g:Profiler's highlighted driver terms. Reactome, KEGG and "
+        "WikiPathways terms are always kept (g:Profiler highlights GO terms only).")
+    run = c_run.button("Run enrichment", type="primary", key="cand_exp_gprof_run", width="stretch",
+                       disabled=not genes or not sources)
+
+    background = universe if domain_scope == "custom_annotated" else None
+    current_key = gprof.query_key(genes, sources, domain_scope, background, method) if genes and sources else ""
+    stored = st.session_state.get(GPROF_RESULT_KEY)
+    # "Re-query (ignore cache)" sets this flag (on_click); it applies only to the settings it was shown for
+    refresh = (bool(st.session_state.pop("cand_exp_gprof_refresh_clicked", False)) and bool(stored)
+               and stored["key"] == current_key)
+    if run or refresh:
+        with st.spinner("Querying g:Profiler…" if refresh else "Running g:Profiler enrichment…"):
+            result = gprof.run_gprofiler_enrichment(genes, sources, domain_scope, background, method,
+                                                    cache_dir=GPROF_CACHE_DIR, force_refresh=refresh)
+        stored = {"key": current_key, "result": result}
+        st.session_state[GPROF_RESULT_KEY] = stored
+    if not stored:
+        st.caption("Choose databases and a background, then press **Run enrichment** (nothing is sent until then; "
+                   "only gene symbols are sent to g:Profiler).")
+        return
+    result = stored["result"]
+    if stored["key"] != current_key:
+        st.caption("Candidate selection or enrichment settings changed since the last run — click **Run enrichment** "
+                   "to refresh. Showing the previous results.")
+    if not result.ok:
+        st.error(result.error)
+        return
+
+    shown = gprof.filter_enrichment_results(result.terms, driver_only=driver_only)
+    settings = result.settings
+    bg_text = ("whole genome (annotated)" if settings["domain_scope"] == "annotated"
+               else f"assay background ({settings['n_background']:,} genes)")
+    origin = (f"Loaded from local cache ({result.timestamp})" if result.from_cache
+              else "Live g:Profiler query · saved to cache" + (" (via environment proxy)" if result.via_proxy else ""))
+    count = f"{result.n_terms:,} enriched term{'' if result.n_terms == 1 else 's'}"
+    if driver_only:
+        count += f" ({len(shown):,} after GO driver filter)"
+    c_status, c_refresh = st.columns([5, 1], vertical_alignment="center")
+    c_status.caption(f"**{count}** · {origin} · Background: {bg_text} · "
+                     f"Correction: {'BH FDR' if settings['method'] == 'fdr' else 'g:SCS'} "
+                     f"(p_adj ≤ {settings['threshold']:g}) · {', '.join(settings['sources'])}"
+                     + (f" · g:Profiler {result.version}" if result.version else ""))
+    if result.from_cache:
+        c_refresh.button("Re-query (ignore cache)", key="cand_exp_gprof_refresh", width="stretch",
+                         on_click=lambda: st.session_state.update(cand_exp_gprof_refresh_clicked=True),
+                         disabled=stored["key"] != current_key)
+    if result.unrecognized:
+        st.caption(f"{len(result.unrecognized):,} input gene{'s' if len(result.unrecognized) != 1 else ''} not "
+                   f"recognised by g:Profiler: {', '.join(result.unrecognized[:15])}"
+                   + (" …" if len(result.unrecognized) > 15 else ""))
+
+    c_x, c_top, c_fmt = st.columns([1.6, 1.6, 1], vertical_alignment="bottom")
+    x_mode = c_x.radio("X-axis", list(gprof.X_MODES), format_func=gprof.X_MODES.get, key="cand_exp_gprof_x",
+                       horizontal=True)
+    top_n = c_top.slider("Max terms", 5, 40, key="cand_exp_gprof_top_n")
+    fmt = c_fmt.selectbox("Image export", ["png", "svg"], format_func=str.upper, key="cand_exp_gprof_export",
+                          help="Format of the camera button in the chart toolbar.")
+    fig = gprof.build_enrichment_dotplot(shown, x_mode, top_n, settings["threshold"])
+    st.plotly_chart(fig, width="stretch", key="cand_exp_gprof_chart",
+                    config={"toImageButtonOptions": {"format": fmt, "filename": "candidate_enrichment_dotplot",
+                                                     "scale": 2}})
+    if len(shown):
+        st.caption("Dot size = overlapping candidate genes; color and symbol = database. "
+                   + ("Dotted line = significance threshold." if x_mode == "neg_log10_p" else
+                      "Gene ratio = overlapping genes / query genes annotated in that database."))
+        table = pd.DataFrame({
+            "Source": shown["source"], "Term ID": shown["term_id"], "Term Name": shown["term_name"],
+            "p_adj": shown["p_value"], "Overlap": shown["overlap_label"], "Gene Ratio": shown["gene_ratio"],
+            "GO Driver": shown.apply(gprof_go_driver, axis=1), "Matching Candidate Genes": shown["genes_display"],
+        })
+        st.dataframe(table, hide_index=True, width="stretch", height=min(420, 38 + 35 * len(table)),
+                     column_config={"p_adj": st.column_config.NumberColumn(format="%.2e"),
+                                    "Gene Ratio": st.column_config.NumberColumn(format="percent"),
+                                    "Overlap": st.column_config.TextColumn(help="Overlapping genes / term size")})
+        export = shown.drop(columns=["genes"]).rename(columns={"p_value": "p_adj", "highlighted": "go_driver"})
+        st.download_button("⬇️ Download Enriched Terms (.tsv)", export.to_csv(sep="\t", index=False).encode("utf-8"),
+                           file_name="candidate_enrichment_terms.tsv", mime="text/tab-separated-values",
+                           key="cand_exp_gprof_download")
 
 
 @st.cache_data(show_spinner=False, max_entries=128)
@@ -1733,6 +1876,11 @@ def inject_styles() -> None:
         [class*="st-key-cancel_run_"] button:hover {{ filter: brightness(0.92); color: #ffffff; border-color: {DANGER}; }}
         [class*="st-key-next_step_"][class*="_stage"] button {{ background: {accent}; border-color: {accent}; color: #ffffff; }}
         [class*="st-key-next_step_"][class*="_stage"] button:hover {{ filter: brightness(0.92); color: #ffffff; }}
+
+        /* g:Profiler "Database guide" popover body: compact text so table + notes fit without inner scrolling */
+        .st-key-cand_exp_gprof_guide_body [data-testid="stMarkdownContainer"] {{ font-size: 0.8rem; line-height: 1.4; }}
+        .st-key-cand_exp_gprof_guide_body th, .st-key-cand_exp_gprof_guide_body td {{ padding: 0.25rem 0.5rem; }}
+        .st-key-cand_exp_gprof_guide_body li {{ margin: 0 0 0.25rem 0; }}
         </style>"""
     )
 

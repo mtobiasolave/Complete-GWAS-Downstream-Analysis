@@ -39,6 +39,7 @@ and usage live in `README.md`; do not duplicate them here. Claude Code loads thi
 | `scripts/rg_network.py` | rg Network Graph: `build_rg_network` (dedup, significance / abs(rg) / sign filters, node stats, deterministic weighted label-propagation clusters), `layout_positions` (seeded NumPy Fruchterman-Reingold or circular), `node_sizes`, `build_rg_network_figure`; pure NumPy/Plotly, no networkx |
 | `scripts/chr_pleiotropy_track.py` | Chromosome Pleiotropy Track: `HG19_LENGTHS`, `normalize_chrom`, `chrom_offsets`, local position readers (`read_table_positions`, `read_cache_positions`, `read_ldscore_positions`, `merge_position_sources`, `cpg_position`, `read_tag_snps`), `prepare_chr_track_data`, `build_chr_pleiotropy_figure`; no network code |
 | `scripts/candidate_explorer.py` | Candidate Explorer: `build_candidate_locus_table` (one row per rsID, DNA + RNA, informational evidence attributes), `Criteria` (`min_traits`, `required_traits`, `gene_query`) + `filter_candidates` (fixed order, funnel dict, criteria summary), `format_funnel`, `derive_candidate_genes`, `build_candidate_sankey_figure` (`SankeyBuilder`, detailed / compact); no weights, no network code |
+| `scripts/gprofiler_enrichment.py` | On-demand g:Profiler enrichment (Candidate Explorer): `build_payload` / `query_key` (SHA-256), `run_gprofiler_enrichment` (POST g:GOSt via `rna_genes_common.create_session`, never raises -> `EnrichmentResult`), `parse_gprofiler_results`, `filter_enrichment_results`, `build_enrichment_dotplot`; cache `results/.cache/gprofiler/` |
 | `scripts/upset_plot.py` | Cross-trait UpSet: `clean_items`, `trait_item_sets`, `compute_upset` (exclusive intersections), `upset_figure` (2x2 Plotly) |
 | `scripts/run_pipeline.py` | Launcher used by `app.py` and the sbatch controller (`python -m snakemake <target> --rerun-incomplete ...`) |
 | `scripts/run_pipeline.sbatch` | Slurm controller job (`--partition=irbio01`, log `logs/runs/controller_%j.log`) |
@@ -47,7 +48,7 @@ and usage live in `README.md`; do not duplicate them here. Claude Code loads thi
 
 Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared helpers module):
 `test_annotate_rna_genes.py` (both RNA backends, offline fakes + 2 opt-in live classes), `test_candidate_explorer.py`,
-`test_chr_pleiotropy_track.py`, `test_gwas_preview.py`,
+`test_chr_pleiotropy_track.py`, `test_gprofiler_enrichment.py` (mocked HTTP + 1 opt-in live class), `test_gwas_preview.py`,
 `test_gz_inputs.py` (.gz/.bgz across modules + LDSC munge), `test_job_status.py`, `test_ldsc_h2_summary.py`,
 `test_rg_matrix.py`, `test_rg_network.py`, `test_snp_effects.py`, `test_summary_writers.py` (in-process rg/h2 writers, >8,191-char inputs),
 `test_upset_plot.py`.
@@ -116,6 +117,22 @@ Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared
 - Downstream handoff contract: `st.session_state["candidate_explorer_selection"]` (`CANDIDATE_SELECTION_KEY`) =
   `{snps: sorted rsIDs, genes: sorted symbols, criteria_summary: str, snps_df, genes_df, traits: counted traits}`,
   rewritten on every run of the tab. Downstream features read it; keep the keys stable.
+- Pathway & GO Enrichment (g:Profiler) at the bottom of the Candidate Explorer tab (`gprofiler_section`, keys
+  `cand_exp_gprof_*`, result in session state `cand_exp_gprof_result` = {key: query hash, result}): input = handoff
+  `genes` (or a pasted list from the collapsed expander), queried ONLY on *Run enrichment* (never on widget changes).
+  Settings: databases (`GO:BP`, `GO:MF`, `GO:CC`, `REAC`, `KEGG`, `WP`; default GO:BP + REAC + KEGG), background
+  `annotated` (whole genome) or `custom_annotated` (assay background = every mapped gene of the loaded locus table),
+  correction `fdr` (BH, default) or `g_SCS`, threshold 0.05. Payload always has `no_evidences: false` (per-term
+  `intersections`) and `highlight: true` (without it g:Profiler returns no `highlighted` flag). Exact overlapping genes:
+  `intersections[i]` aligns with `meta.genes_metadata.query.<q>.ensgs` (deduplicated, unrecognised symbols removed),
+  mapped back to input symbols via `mapping`; never align it with `meta.query_metadata.queries`. *GO driver terms only*
+  is a display filter: GO terms must be `highlighted`, REAC / KEGG / WP terms are always kept (g:Profiler never
+  highlights them). Cache: `results/.cache/gprofiler/<query_key>.json` (raw response + request); repeat runs load it,
+  *Re-query (ignore cache)* = `force_refresh`. A stale result (selection or settings changed) stays visible with a
+  caption. Failures (offline node, HTTP error, bad JSON) show an error box, never an exception. A `st.popover`
+  (*More info · Databases & settings*, key `cand_exp_gprof_guide`, right of the section title) shows the static guide
+  `gprof.database_guide_markdown()` (`SOURCE_GUIDE` table + `SETTINGS_GUIDE` notes) in a keyed container
+  (`cand_exp_gprof_guide_body`, compact CSS so it fits a 900 px-high window without inner scrolling); closed by default.
 - rg tab: modes All-vs-All Matrix (lower triangle via `rg_matrix.lower_triangle`; diagonal trimmed; transparent
   overlay trace for NA / not-computed cells; `hoverongaps=False`), Target vs. Panel (forest plot) and Network
   Graph (`rg_network_section`; reuses the matrix trait selection; keys `rg_net_*`; edges red = positive / blue =
@@ -131,7 +148,7 @@ Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared
   Streamlit `primaryColor` (sliders etc. keep the default theme).
 - All CSS lives in `inject_styles()` and is scoped with Streamlit 1.66 hooks: `.st-key-<key>` classes
   (`main_tab`, `roadmap_row`, `roadmap_step_*`, `roadmap_go_*`, `run_strip`, `cancel_run_*`,
-  `next_step_*_stage`), `[data-testid="stTab"]`, `[data-selected]`, `[data-hovered]`,
+  `next_step_*_stage`, `cand_exp_gprof_guide_body`), `[data-testid="stTab"]`, `[data-selected]`, `[data-hovered]`,
   `.react-aria-SelectionIndicator`, `[data-testid="stAppDeployButton"]` (hidden). Never add unscoped rules that
   reach inner widgets or the rg tab; never set `p { margin-bottom: 0 }` (Streamlit offsets markdown `p` by -1rem).
   Renaming a widget/container key silently breaks its CSS.
@@ -186,7 +203,8 @@ Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared
   and remove a junction only with `cmd /c rmdir data\raw_data` (recursive deletes follow it).
 - Network: the RNA backends ignore proxy variables (`trust_env = False`) unless the direct connection fails;
   GTEx uses `create_http_session` (honours proxy variables). A3 and B2 need outbound internet on the node
-  that runs them.
+  that runs them. The dashboard's g:Profiler enrichment uses the same `create_session` (`trust_env = False`), one
+  short retry, and the environment proxy only when the direct connection fails; it sends gene symbols only.
 - Config: `config_local.yaml` (git-ignored) overrides `config.yaml` whenever present; don't copy it to the HPC.
   Slurm profile: never put `--output`, `--error`, `--partition`, `--mem` or `--time` in `slurm_extra` (the
   executor plugin forbids them); use resources and `slurm-logdir`.
@@ -202,8 +220,8 @@ Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared
 ## 8. Dev and verification commands (from the repo root, env activated)
 ```bash
 conda activate snakemake9_env
-python -m unittest discover -s tests       # pytest is NOT installed; 3 live-API tests skip by default
-RUN_LIVE_UCSC=1 RUN_LIVE_ENSEMBL=1 python -m unittest discover -s tests   # include live UCSC/Ensembl checks
+python -m unittest discover -s tests       # pytest is NOT installed; 4 live-API tests skip by default
+RUN_LIVE_UCSC=1 RUN_LIVE_ENSEMBL=1 RUN_LIVE_GPROFILER=1 python -m unittest discover -s tests   # include live API checks
 python -m py_compile app.py scripts/*.py   # syntax check
 snakemake -n all                           # DAG dry-run (also: dna, rna, munge, rg, h2)
 streamlit run app.py                       # dashboard (port from .streamlit/config.toml if present)
