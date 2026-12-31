@@ -38,6 +38,7 @@ and usage live in `README.md`; do not duplicate them here. Claude Code loads thi
 | `scripts/rg_matrix.py` | Lower-triangular All-vs-all rg matrix data (`lower_triangle`, `RgMatrix.mask/gaps`) |
 | `scripts/rg_network.py` | rg Network Graph: `build_rg_network` (dedup, significance / abs(rg) / sign filters, node stats, deterministic weighted label-propagation clusters), `layout_positions` (seeded NumPy Fruchterman-Reingold or circular), `node_sizes`, `build_rg_network_figure`; pure NumPy/Plotly, no networkx |
 | `scripts/chr_pleiotropy_track.py` | Chromosome Pleiotropy Track: `HG19_LENGTHS`, `normalize_chrom`, `chrom_offsets`, local position readers (`read_table_positions`, `read_cache_positions`, `read_ldscore_positions`, `merge_position_sources`, `cpg_position`, `read_tag_snps`), `prepare_chr_track_data`, `build_chr_pleiotropy_figure`; no network code |
+| `scripts/candidate_explorer.py` | Candidate Explorer: `build_candidate_locus_table` (one row per rsID, DNA + RNA), `Criteria` + `filter_candidates` (fixed-order rules, funnel, summary), `resolve_gene_scope` / `selection_summary` (gene scope auto / all / evidence), `derive_candidate_genes`, `build_candidate_sankey_figure` (`SankeyBuilder`, detailed / compact); no weights, no network code |
 | `scripts/upset_plot.py` | Cross-trait UpSet: `clean_items`, `trait_item_sets`, `compute_upset` (exclusive intersections), `upset_figure` (2x2 Plotly) |
 | `scripts/run_pipeline.py` | Launcher used by `app.py` and the sbatch controller (`python -m snakemake <target> --rerun-incomplete ...`) |
 | `scripts/run_pipeline.sbatch` | Slurm controller job (`--partition=irbio01`, log `logs/runs/controller_%j.log`) |
@@ -45,7 +46,8 @@ and usage live in `README.md`; do not duplicate them here. Claude Code loads thi
 | `patches/ldsc_python3.patch` | Patch for `../ldsc` (see invariants) |
 
 Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared helpers module):
-`test_annotate_rna_genes.py` (both RNA backends, offline fakes + 2 opt-in live classes), `test_chr_pleiotropy_track.py`, `test_gwas_preview.py`,
+`test_annotate_rna_genes.py` (both RNA backends, offline fakes + 2 opt-in live classes), `test_candidate_explorer.py`,
+`test_chr_pleiotropy_track.py`, `test_gwas_preview.py`,
 `test_gz_inputs.py` (.gz/.bgz across modules + LDSC munge), `test_job_status.py`, `test_ldsc_h2_summary.py`,
 `test_rg_matrix.py`, `test_rg_network.py`, `test_snp_effects.py`, `test_summary_writers.py` (in-process rg/h2 writers, >8,191-char inputs),
 `test_upset_plot.py`.
@@ -67,7 +69,8 @@ Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared
 ## 4. Dashboard architecture (`app.py`)
 - Navigation: 4-stage roadmap (`ROADMAP`): 1 Select Sumstats -> 2 DNA / RNA Methylation -> 3 Munge Sumstats
   -> 4 Heritability & Genetic Correlations. Tabs (`MAIN_TABS`): `1 · 🚀 Pipeline`, `2 · 🧬 DNA Methylation`,
-  `2 · 🔬 RNA Methylation`, `2 · 🔗 Multi-Omics Overlap`, `3 · 🧹 Munge Sumstats`, `4 · 🌱 Heritability (h²)`,
+  `2 · 🔬 RNA Methylation`, `2 · 🔗 Multi-Omics Overlap`, `2 · 🎯 Candidate Explorer`, `3 · 🧹 Munge Sumstats`,
+  `4 · 🌱 Heritability (h²)`,
   `4 · 📊 Genetic Correlations (rg)`. No sidebar (`initial_sidebar_state="collapsed"` is a harmless leftover).
 - `st.tabs(MAIN_TABS, key="main_tab", on_change="rerun")`; roadmap cards and "Next step" buttons set
   `st.session_state["main_tab"]` via `go_to_tab`. Content is NOT gated on `.open`: every tab renders on every
@@ -97,6 +100,22 @@ Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared
   caches, LDSC LD-score files `ldsc.ld_ref_chr`). DNA tables have no SNP positions: unmatched DNA SNPs are
   reported as unmapped, or (opt-in checkbox) drawn at the lower-median hg19 position of their CpGs, flagged
   approximate. Tag SNP = `TAG_SNP` of `dna.mapping_table`; Multi-Omics = SNP in both pleiotropy tables.
+- Candidate Explorer tab (`candidate_explorer_section`, keys `cand_exp_*`): own trait selection (`cand_exp_traits`);
+  locus table from the loaded pleiotropy tables (`candidate_locus_table`, cached on mtimes): DNA `SNP`, `TRAITS_PRESENT`,
+  `CPG_GENES_5KB` (TSS), `GTEX_BRAIN_GENES` (eQTL), `CONCORDANT` / `CONCORDANT_GENES`; RNA `SNP`, `TRAITS_PRESENT`,
+  `GENES`; Tag SNP = `TAG_SNP` of `dna.mapping_table`. Genes are split on `,;|/`, `NA` / `intergenic` dropped,
+  deduplicated case-insensitively (HGNC spelling kept, e.g. C2orf15). Presets only set the criteria widgets
+  (`cand_apply_preset` on_click; Reset also restores *Genes from* = Auto). *Genes from* (`cand_exp_gene_scope`):
+  `auto` (default; `resolve_gene_scope` -> `evidence` when `Criteria.gene_evidence_active`, i.e. a TSS / eQTL /
+  concordance / RNA-gene filter is on, else `all`), `all` (every mapped gene of a passing SNP) or `evidence` (only
+  genes carrying every required gene evidence of their SNP). The funnel counts all mapped genes; gene tables,
+  downloads, Sankey and handoff use the resolved scope. Sankey nodes use `align="left"` (columns stay fixed
+  when a node has no outgoing link).
+- Downstream handoff contract: `st.session_state["candidate_explorer_selection"]` (`CANDIDATE_SELECTION_KEY`) =
+  `{snps: sorted rsIDs, genes: sorted symbols, criteria_summary: str (criteria + gene scope, `selection_summary`, e.g.
+  "Layers: DNA + RNA | Traits >= 2 | TSS + Brain eQTL concordant | Genes: evidence-matched (auto)"), snps_df, genes_df,
+  traits: counted traits, gene_scope: resolved "all" | "evidence"}`, rewritten on every run of the tab. Downstream
+  features read it; keep the keys stable.
 - rg tab: modes All-vs-All Matrix (lower triangle via `rg_matrix.lower_triangle`; diagonal trimmed; transparent
   overlay trace for NA / not-computed cells; `hoverongaps=False`), Target vs. Panel (forest plot) and Network
   Graph (`rg_network_section`; reuses the matrix trait selection; keys `rg_net_*`; edges red = positive / blue =
@@ -116,7 +135,7 @@ Tests (`tests/`, unittest, each file inserts `scripts/` on `sys.path`; no shared
   `.react-aria-SelectionIndicator`, `[data-testid="stAppDeployButton"]` (hidden). Never add unscoped rules that
   reach inner widgets or the rg tab; never set `p { margin-bottom: 0 }` (Streamlit offsets markdown `p` by -1rem).
   Renaming a widget/container key silently breaks its CSS.
-- Widget keys are per tab (`pipeline_`, `dna_`, `rna_`, `multi_`/`multiomics_`, `munge_`, `rg_`, `h2_` prefixes); keep
+- Widget keys are per tab (`pipeline_`, `dna_`, `rna_`, `multi_`/`multiomics_`, `cand_exp_`, `munge_`, `rg_`, `h2_` prefixes); keep
   existing keys stable (session state and CSS depend on them).
 - Keyed widgets keep stale values when their options change: reconcile `st.session_state` before creating
   the widget (patterns: `trait_sharing_filter`, UpSet min-degree clamp, UpSet inspector key with a checksum).
